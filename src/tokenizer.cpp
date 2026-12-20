@@ -109,10 +109,23 @@ std::vector<int32_t> Tokenizer::encode(const std::string& text, bool add_bos) co
         return is_ascii_letter(c) || c >= 0x80; // UTF-8 multibyte letters/symbols
     };
     auto is_space_only = [](unsigned char c) {
-        return c == ' ' || c == '\t';
+        return c == ' ' || c == '\t' || c == '\v' || c == '\f';
     };
     auto is_newline = [](unsigned char c) {
         return c == '\n' || c == '\r';
+    };
+    auto is_ws = [&](unsigned char c) {
+        return is_space_only(c) || is_newline(c);
+    };
+    auto match_contraction = [](const std::string& s, size_t p) -> size_t {
+        if (p + 1 >= s.size() || s[p] != '\'') return 0;
+        unsigned char c1 = static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(s[p + 1])));
+        if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') return 2;
+        if (p + 2 < s.size()) {
+            unsigned char c2 = static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(s[p + 2])));
+            if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) return 3;
+        }
+        return 0;
     };
 
     auto encode_word = [&](const std::string& word) {
@@ -165,66 +178,20 @@ std::vector<int32_t> Tokenizer::encode(const std::string& text, bool add_bos) co
         while (i < n) {
             unsigned char c = static_cast<unsigned char>(chunk[i]);
 
-            // English contractions ('s, 't, 're, 've, 'm, 'll, 'd)
-            if (c == '\'' && i + 1 < n) {
-                unsigned char c1 = static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(chunk[i + 1])));
-                if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
-                    encode_word(chunk.substr(i, 2));
-                    i += 2;
-                    continue;
-                }
-                if (i + 2 < n) {
-                    unsigned char c2 = static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(chunk[i + 2])));
-                    if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
-                        encode_word(chunk.substr(i, 3));
-                        i += 3;
-                        continue;
-                    }
-                }
-            }
-
-            // Newline runs (optionally preceded by spaces)
-            if (is_newline(c)) {
-                size_t j = i + 1;
-                while (j < n && is_newline(static_cast<unsigned char>(chunk[j]))) ++j;
-                encode_word(chunk.substr(i, j - i));
-                i = j;
-                continue;
-            }
-
-            // Single leading space attached to following letters or punctuation
-            if (c == ' ' && i + 1 < n) {
-                unsigned char nx = static_cast<unsigned char>(chunk[i + 1]);
-                if (is_letter_byte(nx)) {
-                    size_t j = i + 2;
-                    while (j < n && is_letter_byte(static_cast<unsigned char>(chunk[j]))) ++j;
-                    encode_word(chunk.substr(i, j - i));
-                    i = j;
-                    continue;
-                }
-                if (!is_space_only(nx) && !is_newline(nx) && !is_ascii_digit(nx)) {
-                    size_t j = i + 2;
-                    while (j < n) {
-                        unsigned char ch = static_cast<unsigned char>(chunk[j]);
-                        if (is_letter_byte(ch) || is_ascii_digit(ch) || is_space_only(ch) || is_newline(ch)) break;
-                        ++j;
-                    }
-                    encode_word(chunk.substr(i, j - i));
-                    i = j;
-                    continue;
-                }
-            }
-
-            // Letter word
-            if (is_letter_byte(c)) {
-                size_t j = i + 1;
+            // Rule 1 (Inkling2 / Llama-4): [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+            const bool direct_letter = is_letter_byte(c);
+            const bool prefixed_letter = !direct_letter && !is_newline(c) && !is_ascii_digit(c)
+                                      && (i + 1 < n) && is_letter_byte(static_cast<unsigned char>(chunk[i + 1]));
+            if (direct_letter || prefixed_letter) {
+                size_t j = prefixed_letter ? (i + 1) : i;
                 while (j < n && is_letter_byte(static_cast<unsigned char>(chunk[j]))) ++j;
+                j += match_contraction(chunk, j);
                 encode_word(chunk.substr(i, j - i));
                 i = j;
                 continue;
             }
 
-            // Digits (up to 3 digits per BPE chunk, matching Llama-3/4/Inkling2)
+            // Rule 2: Digits (1..3 digits per chunk)
             if (is_ascii_digit(c)) {
                 size_t j = i + 1;
                 while (j < n && (j - i) < 3 && is_ascii_digit(static_cast<unsigned char>(chunk[j]))) ++j;
@@ -233,27 +200,54 @@ std::vector<int32_t> Tokenizer::encode(const std::string& text, bool add_bos) co
                 continue;
             }
 
-            // Whitespace run (leave final space for next word if followed by non-space)
-            if (is_space_only(c)) {
-                size_t j = i + 1;
-                while (j < n && is_space_only(static_cast<unsigned char>(chunk[j]))) ++j;
-                if (j > i + 1 && j < n && !is_newline(static_cast<unsigned char>(chunk[j])) && chunk[j - 1] == ' ') {
-                    --j;
+            // Rule 3:  ?[^\s\p{L}\p{N}]+[\r\n/]*
+            const bool is_punct = !is_ws(c) && !is_letter_byte(c) && !is_ascii_digit(c);
+            const bool space_punct = (c == ' ') && (i + 1 < n)
+                                  && !is_ws(static_cast<unsigned char>(chunk[i + 1]))
+                                  && !is_letter_byte(static_cast<unsigned char>(chunk[i + 1]))
+                                  && !is_ascii_digit(static_cast<unsigned char>(chunk[i + 1]));
+            if (is_punct || space_punct) {
+                size_t j = space_punct ? (i + 2) : (i + 1);
+                while (j < n) {
+                    unsigned char ch = static_cast<unsigned char>(chunk[j]);
+                    if (is_ws(ch) || is_letter_byte(ch) || is_ascii_digit(ch)) break;
+                    ++j;
+                }
+                while (j < n) {
+                    unsigned char ch = static_cast<unsigned char>(chunk[j]);
+                    if (is_newline(ch) || ch == '/') ++j;
+                    else break;
                 }
                 encode_word(chunk.substr(i, j - i));
                 i = j;
                 continue;
             }
 
-            // Punctuation run
-            size_t j = i + 1;
-            while (j < n) {
-                unsigned char ch = static_cast<unsigned char>(chunk[j]);
-                if (is_letter_byte(ch) || is_ascii_digit(ch) || is_space_only(ch) || is_newline(ch)) break;
-                ++j;
+            // Rule 4: \s*[\r\n]+
+            if (is_ws(c)) {
+                size_t j = i;
+                size_t last_nl = std::string::npos;
+                while (j < n && is_ws(static_cast<unsigned char>(chunk[j]))) {
+                    if (is_newline(static_cast<unsigned char>(chunk[j]))) last_nl = j;
+                    ++j;
+                }
+                if (last_nl != std::string::npos) {
+                    encode_word(chunk.substr(i, (last_nl + 1) - i));
+                    i = last_nl + 1;
+                    continue;
+                }
+                // Rule 5: \s+(?!\S) -> leave trailing single whitespace if followed by non-whitespace
+                if (j > i + 1 && j < n && !is_ws(static_cast<unsigned char>(chunk[j]))) {
+                    --j;
+                }
+                // Rule 6: \s+
+                encode_word(chunk.substr(i, j - i));
+                i = j;
+                continue;
             }
-            encode_word(chunk.substr(i, j - i));
-            i = j;
+
+            encode_word(chunk.substr(i, 1));
+            ++i;
         }
     };
 
