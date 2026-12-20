@@ -299,6 +299,7 @@ std::string unescape_xml_attr(const std::string& in) {
 }
 
 // Parse <atem:function_calls><atem:invoke name="..."><atem:parameter name="k">v</atem:parameter>...</atem:invoke></atem:function_calls>
+// Also gracefully handles <parameter name="...">, single-quoted attributes, or raw JSON object bodies.
 bool parse_atem_tool_call(const std::string& body,
                           const std::string& fallback_name,
                           const std::string& call_id,
@@ -306,31 +307,46 @@ bool parse_atem_tool_call(const std::string& body,
     out.id = call_id;
     out.name = fallback_name;
 
+    auto extract_name_attr = [](const std::string& s, size_t from, size_t& out_end) -> std::string {
+        size_t npos = s.find("name=", from);
+        if (npos == std::string::npos) return "";
+        size_t qpos = npos + 5;
+        while (qpos < s.size() && s[qpos] == ' ') ++qpos;
+        if (qpos >= s.size() || (s[qpos] != '"' && s[qpos] != '\'')) return "";
+        char quote = s[qpos++];
+        size_t qend = s.find(quote, qpos);
+        if (qend == std::string::npos) return "";
+        out_end = qend + 1;
+        return unescape_xml_attr(s.substr(qpos, qend - qpos));
+    };
+
     size_t inv = body.find("<atem:invoke");
+    if (inv == std::string::npos) inv = body.find("<invoke");
     if (inv != std::string::npos) {
-        size_t npos = body.find("name=\"", inv);
-        if (npos != std::string::npos) {
-            size_t nend = body.find('"', npos + 6);
-            if (nend != std::string::npos) {
-                out.name = unescape_xml_attr(body.substr(npos + 6, nend - (npos + 6)));
-            }
-        }
+        size_t nend = 0;
+        std::string nm = extract_name_attr(body, inv, nend);
+        if (!nm.empty()) out.name = nm;
     }
 
     std::ostringstream args;
     args << "{";
     size_t pos = 0;
     bool first = true;
-    while ((pos = body.find("<atem:parameter", pos)) != std::string::npos) {
-        size_t kpos = body.find("name=\"", pos);
-        if (kpos == std::string::npos) break;
-        size_t kend = body.find('"', kpos + 6);
-        if (kend == std::string::npos) break;
-        std::string key = unescape_xml_attr(body.substr(kpos + 6, kend - (kpos + 6)));
+    while (true) {
+        size_t p_atem = body.find("<atem:parameter", pos);
+        size_t p_bare = body.find("<parameter", pos);
+        bool is_atem = (p_atem != std::string::npos && (p_bare == std::string::npos || p_atem <= p_bare));
+        size_t pstart = is_atem ? p_atem : p_bare;
+        if (pstart == std::string::npos) break;
+
+        size_t kend = 0;
+        std::string key = extract_name_attr(body, pstart, kend);
+        if (key.empty()) break;
 
         size_t gt = body.find('>', kend);
         if (gt == std::string::npos) break;
-        size_t close = body.find("</atem:parameter>", gt + 1);
+        const std::string close_tag = is_atem ? "</atem:parameter>" : "</parameter>";
+        size_t close = body.find(close_tag, gt + 1);
         if (close == std::string::npos) break;
         std::string val = body.substr(gt + 1, close - (gt + 1));
 
@@ -359,10 +375,30 @@ bool parse_atem_tool_call(const std::string& body,
         if (raw_json) args << trimmed;
         else args << "\"" << json_escape(val) << "\"";
 
-        pos = close + 17;
+        pos = close + close_tag.size();
     }
     args << "}";
     out.arguments_json = args.str();
+
+    // Fallback: if model emitted a raw JSON object directly instead of ATEM XML tags
+    if (first) {
+        size_t lb = body.find('{');
+        size_t rb = body.rfind('}');
+        if (lb != std::string::npos && rb != std::string::npos && rb > lb) {
+            std::string cand = body.substr(lb, rb - lb + 1);
+            JsonVal jv;
+            if (JsonParser(cand).parse(jv) && jv.is_obj()) {
+                if (const JsonVal* fn = jv.get("name"); fn && fn->is_str() && !fn->as_str().empty()) {
+                    out.name = fn->as_str();
+                }
+                if (const JsonVal* ar = jv.get("arguments"); ar && ar->is_obj()) {
+                    out.arguments_json = json_dump(*ar);
+                } else {
+                    out.arguments_json = json_dump(jv);
+                }
+            }
+        }
+    }
     return !out.name.empty();
 }
 
@@ -774,7 +810,7 @@ void HttpServer::handle_client(int client_fd) {
         const char* eco_str = (engine_.eco_mode() == EcoMode::Auto) ? "auto"
                             : (engine_.eco_mode() == EcoMode::On ? "on" : "off");
         std::ostringstream js;
-        js << "{\"status\":\"ok\",\"engine\":\"glint\",\"version\":\"0.4.3\",\"device\":\""
+        js << "{\"status\":\"ok\",\"engine\":\"glint\",\"version\":\"0.4.4\",\"device\":\""
            << json_escape(engine_.device_info().name)
            << "\",\"metal4_mpp\":" << (engine_.device_info().metal4_mpp_active ? "true" : "false")
            << ",\"resident\":" << (engine_.is_resident() ? "true" : "false")
@@ -862,7 +898,7 @@ void HttpServer::handle_client(int client_fd) {
         } else {
             std::ostringstream js;
             js << std::fixed << std::setprecision(2)
-               << "{\"engine\":\"glint\",\"version\":\"0.4.3\",\"device\":\""
+               << "{\"engine\":\"glint\",\"version\":\"0.4.4\",\"device\":\""
                << json_escape(engine_.device_info().name)
                << "\",\"metal4_mpp\":" << (engine_.device_info().metal4_mpp_active ? "true" : "false")
                << ",\"resident\":" << (engine_.is_resident() ? "true" : "false")
