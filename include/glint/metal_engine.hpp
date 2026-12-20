@@ -14,6 +14,15 @@
 
 namespace glint {
 
+enum class EcoMode { Off, On, Auto };
+
+struct PowerStatus {
+    int      adapter_watts      = 0;
+    int      battery_pct        = 100;
+    bool     on_ac              = true;
+    uint32_t effective_duty_pct = 100; // 100 = full power, 20-30 = 20W-safe eco pacing
+};
+
 struct EngineOptions {
     std::string model_path;
     std::string draft_path;       // Optional DFlash-2 GGUF (block_size = 16)
@@ -23,6 +32,8 @@ struct EngineOptions {
     uint32_t    max_ctx    = 65536;
     uint32_t    draft_len  = 15;  // Full DFlash-2 block_size - 1 = 15 tokens/round!
     bool        use_mpp    = true;
+    EcoMode     eco_mode   = EcoMode::Off;
+    uint32_t    eco_duty_pct = 25; // Target GPU duty cycle (%) when eco mode is active
 };
 
 struct GenerateParams {
@@ -125,6 +136,12 @@ public:
     bool release_idle_memory();
     bool is_resident() const { return resident_; }
 
+    // Power-aware Apple Silicon Eco Mode (duty-cycles GPU bursts to match 20W-65W adapters)
+    void        set_eco_mode(EcoMode mode, uint32_t duty_pct = 25);
+    EcoMode     eco_mode() const { return eco_mode_; }
+    uint32_t    eco_duty_pct() const { return eco_duty_pct_; }
+    PowerStatus query_power_status() const;
+
     // Live telemetry metrics for /metrics endpoint
     double   kv_cache_mib() const { return double(kv_layout_.total_bytes) / (1024.0 * 1024.0); }
     uint32_t max_ctx() const { return kv_layout_.max_ctx; }
@@ -162,6 +179,8 @@ private:
     bool            has_lora_  = false;
     bool            loaded_    = false;
     bool            resident_  = false;
+    EcoMode         eco_mode_  = EcoMode::Off;
+    uint32_t        eco_duty_pct_ = 25;
 
     uint64_t        total_prompt_tokens_    = 0;
     uint64_t        total_cached_tokens_    = 0;

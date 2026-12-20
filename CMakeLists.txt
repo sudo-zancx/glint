@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(glint VERSION 0.4.0 LANGUAGES CXX OBJCXX)
+project(glint VERSION 0.4.1 LANGUAGES CXX OBJCXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -25,6 +25,7 @@ if(APPLE)
         "-framework Metal"
         "-framework Foundation"
         "-framework Accelerate"
+        "-framework IOKit"
     )
     set_source_files_properties(src/metal/metal_engine.mm PROPERTIES
         COMPILE_FLAGS "-fobjc-arc"

@@ -748,13 +748,48 @@ void HttpServer::handle_client(int client_fd) {
     }
 
     if (method == "GET" && path == "/health") {
+        const auto ps = engine_.query_power_status();
+        const char* eco_str = (engine_.eco_mode() == EcoMode::Auto) ? "auto"
+                            : (engine_.eco_mode() == EcoMode::On ? "on" : "off");
         std::ostringstream js;
-        js << "{\"status\":\"ok\",\"engine\":\"glint\",\"version\":\"0.4.0\",\"device\":\""
+        js << "{\"status\":\"ok\",\"engine\":\"glint\",\"version\":\"0.4.1\",\"device\":\""
            << json_escape(engine_.device_info().name)
            << "\",\"metal4_mpp\":" << (engine_.device_info().metal4_mpp_active ? "true" : "false")
            << ",\"resident\":" << (engine_.is_resident() ? "true" : "false")
+           << ",\"eco_mode\":\"" << eco_str << "\""
+           << ",\"duty_pct\":" << ps.effective_duty_pct
+           << ",\"adapter_watts\":" << ps.adapter_watts
+           << ",\"battery_pct\":" << ps.battery_pct
            << ",\"dflash2_block_size\":" << (engine_.has_draft() ? engine_.draft_config().block_size : 0)
            << ",\"max_ctx\":" << engine_.max_ctx() << "}";
+        send_json(client_fd, 200, js.str());
+        ::close(client_fd);
+        return;
+    }
+
+    if (method == "POST" && path == "/eco") {
+        JsonVal req;
+        EcoMode mode = engine_.eco_mode();
+        uint32_t duty = engine_.eco_duty_pct();
+        if (!body.empty() && JsonParser(body).parse(req) && req.is_obj()) {
+            if (const JsonVal* mv = req.get("mode"); mv && mv->is_str()) {
+                const std::string& ms = mv->as_str();
+                if (ms == "auto") mode = EcoMode::Auto;
+                else if (ms == "on") mode = EcoMode::On;
+                else if (ms == "off") mode = EcoMode::Off;
+            }
+            if (const JsonVal* dv = req.get("duty_pct"); dv && dv->is_num()) {
+                duty = static_cast<uint32_t>(std::clamp(dv->as_num(25.0), 10.0, 100.0));
+            }
+        }
+        engine_.set_eco_mode(mode, duty);
+        const auto ps = engine_.query_power_status();
+        const char* eco_str = (mode == EcoMode::Auto) ? "auto" : (mode == EcoMode::On ? "on" : "off");
+        std::ostringstream js;
+        js << "{\"ok\":true,\"eco_mode\":\"" << eco_str
+           << "\",\"duty_pct\":" << ps.effective_duty_pct
+           << ",\"adapter_watts\":" << ps.adapter_watts
+           << ",\"battery_pct\":" << ps.battery_pct << "}";
         send_json(client_fd, 200, js.str());
         ::close(client_fd);
         return;
@@ -805,7 +840,7 @@ void HttpServer::handle_client(int client_fd) {
         } else {
             std::ostringstream js;
             js << std::fixed << std::setprecision(2)
-               << "{\"engine\":\"glint\",\"version\":\"0.4.0\",\"device\":\""
+               << "{\"engine\":\"glint\",\"version\":\"0.4.1\",\"device\":\""
                << json_escape(engine_.device_info().name)
                << "\",\"metal4_mpp\":" << (engine_.device_info().metal4_mpp_active ? "true" : "false")
                << ",\"resident\":" << (engine_.is_resident() ? "true" : "false")

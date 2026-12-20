@@ -1,4 +1,6 @@
 #import <Foundation/Foundation.h>
+#import <IOKit/ps/IOPowerSources.h>
+#import <IOKit/ps/IOPSKeys.h>
 #import <Metal/Metal.h>
 
 #include "glint/metal_engine.hpp"
@@ -14,6 +16,7 @@
 #include <random>
 #include <sstream>
 #include <sys/mman.h>
+#include <thread>
 #include <unordered_map>
 
 namespace glint {
@@ -1637,9 +1640,78 @@ bool MetalEngine::load(const EngineOptions& opts, std::string* err) {
 
     impl_->cached_tokens.clear();
     impl_->draft_kv_synced = false;
+    eco_mode_ = opts.eco_mode;
+    eco_duty_pct_ = std::clamp<uint32_t>(opts.eco_duty_pct, 10u, 100u);
     loaded_ = true;
     resident_ = true;
     return true;
+}
+
+void MetalEngine::set_eco_mode(EcoMode mode, uint32_t duty_pct) {
+    eco_mode_ = mode;
+    eco_duty_pct_ = std::clamp<uint32_t>(duty_pct, 10u, 100u);
+}
+
+PowerStatus MetalEngine::query_power_status() const {
+    PowerStatus ps;
+    @autoreleasepool {
+        CFDictionaryRef adapter = IOPSCopyExternalPowerAdapterDetails();
+        if (adapter) {
+            NSDictionary* ad = (__bridge_transfer NSDictionary*)adapter;
+            NSNumber* watts = ad[@kIOPSPowerAdapterWattsKey];
+            if (watts) ps.adapter_watts = [watts intValue];
+            ps.on_ac = true;
+        } else {
+            ps.on_ac = false;
+            ps.adapter_watts = 0;
+        }
+
+        CFTypeRef blob = IOPSCopyPowerSourcesInfo();
+        if (blob) {
+            CFArrayRef list = IOPSCopyPowerSourcesList(blob);
+            if (list) {
+                CFIndex cnt = CFArrayGetCount(list);
+                for (CFIndex i = 0; i < cnt; ++i) {
+                    CFDictionaryRef desc = IOPSGetPowerSourceDescription(blob, CFArrayGetValueAtIndex(list, i));
+                    if (!desc) continue;
+                    NSDictionary* d = (__bridge NSDictionary*)desc;
+                    NSNumber* cur = d[@kIOPSCurrentCapacityKey];
+                    NSNumber* maxc = d[@kIOPSMaxCapacityKey];
+                    if (cur && maxc && [maxc intValue] > 0) {
+                        ps.battery_pct = ([cur intValue] * 100) / [maxc intValue];
+                    }
+                    NSString* state = d[@kIOPSPowerSourceStateKey];
+                    if (state && [state isEqualToString:@kIOPSACPowerValue]) {
+                        ps.on_ac = true;
+                    }
+                    break;
+                }
+                CFRelease(list);
+            }
+            CFRelease(blob);
+        }
+    }
+
+    if (eco_mode_ == EcoMode::Off) {
+        ps.effective_duty_pct = 100u;
+    } else if (eco_mode_ == EcoMode::On) {
+        ps.effective_duty_pct = std::clamp<uint32_t>(eco_duty_pct_, 10u, 100u);
+    } else {
+        // EcoMode::Auto: adapt GPU duty cycle to live adapter wattage & battery level!
+        if (ps.on_ac && ps.adapter_watts >= 90) {
+            ps.effective_duty_pct = 100u;
+        } else if (ps.on_ac && ps.adapter_watts >= 60) {
+            ps.effective_duty_pct = 65u;
+        } else if (ps.on_ac && ps.adapter_watts >= 40) {
+            ps.effective_duty_pct = 45u;
+        } else {
+            // 20W-35W adapter or battery power: match ~18-22W average system draw
+            uint32_t d = std::clamp<uint32_t>(eco_duty_pct_, 10u, 50u);
+            if (ps.battery_pct < 30) d = std::min<uint32_t>(d, 15u);
+            ps.effective_duty_pct = d;
+        }
+    }
+    return ps;
 }
 
 bool MetalEngine::release_idle_memory() {
@@ -2020,16 +2092,28 @@ bool MetalEngine::generate(const std::vector<int32_t>& prompt_tokens,
             ? (total_prompt - draft_cfg_.sliding_window)
             : 0u;
 
-        // 2. Prefill remaining prompt tokens in <=256-token Metal 4 MPP chunks
+        // 2. Prefill remaining prompt tokens (with closed-loop GPU duty-cycle pacing in Eco Mode!)
+        const uint32_t init_duty = query_power_status().effective_duty_pct;
+        const uint32_t prefill_chunk_cap = (init_duty < 100u) ? 128u : kMaxBatchTokens;
+
+        auto eco_pace_sleep = [&](double active_ms, uint32_t duty_pct) {
+            if (duty_pct >= 100u || active_ms <= 0.0) return;
+            const double sleep_ms = active_ms * double(100u - duty_pct) / double(duty_pct);
+            if (sleep_ms >= 1.0) {
+                std::this_thread::sleep_for(std::chrono::microseconds(static_cast<int64_t>(sleep_ms * 1000.0)));
+            }
+        };
+
         auto t_prefill_0 = std::chrono::steady_clock::now();
         uint32_t pos = lcp;
         while (pos < total_prompt) {
-            const uint32_t chunk = std::min<uint32_t>(kMaxBatchTokens, total_prompt - pos);
+            const uint32_t chunk = std::min<uint32_t>(prefill_chunk_cap, total_prompt - pos);
             const bool is_last   = (pos + chunk == total_prompt);
             const bool need_draft_inj = use_spec && ((pos + chunk) > draft_win_start);
 
             std::memcpy([impl_->buf_tok_ids contents], prompt_tokens.data() + pos, chunk * sizeof(int32_t));
 
+            auto cb_t0 = std::chrono::steady_clock::now();
             id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             impl_->encode_target_forward(enc, cfg_, kv_layout_, has_lora_,
@@ -2043,6 +2127,10 @@ bool MetalEngine::generate(const std::vector<int32_t>& prompt_tokens,
             if ([cb status] != MTLCommandBufferStatusCompleted) {
                 if (err) *err = "Metal command buffer error during prefill";
                 return false;
+            }
+            auto cb_t1 = std::chrono::steady_clock::now();
+            if (!is_last && init_duty < 100u) {
+                eco_pace_sleep(std::chrono::duration<double, std::milli>(cb_t1 - cb_t0).count(), init_duty);
             }
             pos += chunk;
         }
@@ -2223,6 +2311,13 @@ bool MetalEngine::generate(const std::vector<int32_t>& prompt_tokens,
                 }
                 if (!keep_going) break;
                 anchor_tok = vr.accepted_tokens.back();
+                if (init_duty < 100u) {
+                    const uint32_t cur_duty = ((out_stats.spec_rounds & 15u) == 0u)
+                                            ? query_power_status().effective_duty_pct
+                                            : init_duty;
+                    const double round_active_ms = (prof_draft_ms + prof_verify_ms) / double(out_stats.spec_rounds);
+                    eco_pace_sleep(round_active_ms, cur_duty);
+                }
             }
 
             // Flush final accepted features into draft KV so multi-turn follow-ups stay warm
@@ -2268,6 +2363,9 @@ bool MetalEngine::generate(const std::vector<int32_t>& prompt_tokens,
                 if (is_stop_tok(tok)) break;
                 if (!emit_tok(tok)) break;
                 anchor_tok = tok;
+                if (init_duty < 100u) {
+                    eco_pace_sleep(48.0, init_duty);
+                }
             }
         }
 

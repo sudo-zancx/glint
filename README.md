@@ -18,7 +18,7 @@ Muse Glimmer 1.5 has an architecture that maps unusually well to Apple Silicon w
 2. **Apple Metal 4 MPP GQA-16 FlashAttention-2 (`Bq=4, M=64` Prefill + Split-K Decode):** Processes 4 tokens x 16 GQA heads = **64 queries simultaneously** against shared 32-token K/V tiles in 20.5 KiB SRAM on M5 Neural Accelerators (`64x` KV DRAM bandwidth reduction during prefill!), plus 16x-reuse Split-K MPP FA2 for long-context decode.
 3. **Full `block_size = 16` DFlash-2 Speculative Decoding on GPU:** Captures target layer inputs `[2, 14, 26, 38, 50]` directly into `half`, fuses K+V KV injection + 5-layer draft block into 1 command buffer with Split-K 1-simdgroup projections, fused dual-output RMSNorm, and fused Conv1D+Residual kernels (`15.1 ms` inject+draft), runs BF16 Metal 4 MPP selector projections + GPU exact top-16 + direct BF16 pairwise lattice scoring, and verifies 16 tokens in one Metal 4 MPP target pass (`76.5 ms`).
 4. **Tiny 16:1 GQA Hybrid SWA-2048 + Global KV Cache + NVMe `.glkv` Slot Paging + Zero-RAM Idle Unload:** 39 of 52 layers use a power-of-2 4,096-slot SWA-2048 ring buffer (1-cycle bitmask indexing + up to 2,048-token rollback safety). Compact `.glkv` + `.gldk` session snapshots page multi-agent sessions to and from Apple NVMe SSD in **`99 ms`** instead of 80-100 s cold re-prefill. Optional `--idle-unload <sec>` (or `POST /unload`) saves the active session to NVMe, frees GPU KV/scratch buffers, and advises macOS to reclaim weight pages (`~100 MiB` RSS while idle, `<140 ms` seamless wakeup).
-5. **Drop-In OpenAI HTTP/1.1 + SSE Server:** Zero-dependency C++20 server supporting `/v1/chat/completions` (streaming SSE and non-streaming), Muse Glimmer 1.5 reasoning tags (`to=self` -> `reasoning_content`), native ATEM tool calling (`<atem:function_calls>` -> OpenAI `tool_calls`), `/v1/completions`, `/v1/models`, `/tokenize`, `/health`, `/unload`, and `/metrics` (JSON or Prometheus).
+5. **Drop-In OpenAI HTTP/1.1 + SSE Server + Power-Aware Apple Silicon Eco Mode:** Zero-dependency C++20 server supporting `/v1/chat/completions` (streaming SSE and non-streaming), Muse Glimmer 1.5 reasoning tags (`to=self` -> `reasoning_content`), native ATEM tool calling (`<atem:function_calls>` -> OpenAI `tool_calls`), `/v1/completions`, `/v1/models`, `/tokenize`, `/health`, `/unload`, `/eco`, and `/metrics` (JSON or Prometheus). Native IOKit power inspection (`--eco auto --duty-pct 25`) runs at **100% full blast on >=90W adapters** and automatically duty-cycles GPU bursts on 15W-65W USB-C chargers (`30.2 C` flat thermals, 3x lower power draw, ~17-24 tok/s on code!).
 
 ---
 
@@ -112,7 +112,7 @@ cmake --build build -j8
   --prompt "Write a clean C++20 thread-safe LRU cache." \
   --max-tokens 512 --ctx 65536
 
-# Serve OpenAI-compatible HTTP/SSE API with NVMe .glkv slot paging + zero-RAM idle unload
+# Serve OpenAI-compatible HTTP/SSE API with NVMe .glkv paging + idle unload + power-aware Eco Mode
 ./build/glint serve \
   --model Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
   --draft dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
@@ -120,6 +120,7 @@ cmake --build build -j8
   --kernels src/metal/kernels \
   --slot-dir /tmp/glint-slots \
   --idle-unload 180 \
+  --eco auto --duty-pct 25 \
   --port 8089 --ctx 65536 --alias muse-glimmer-1.5
 ```
 

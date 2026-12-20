@@ -143,6 +143,17 @@ int main(int argc, char** argv) {
             else if (a == "--ignore-eos") gp.ignore_eos = true;
             else if (a == "--raw") raw_prompt = true;
             else if (a == "--parity") check_parity = true;
+            else if (a == "--eco") {
+                if (i + 1 < argc && argv[i + 1][0] != '-') {
+                    std::string m = argv[++i];
+                    if (m == "auto") opts.eco_mode = glint::EcoMode::Auto;
+                    else if (m == "off") opts.eco_mode = glint::EcoMode::Off;
+                    else opts.eco_mode = glint::EcoMode::On;
+                } else {
+                    opts.eco_mode = glint::EcoMode::On;
+                }
+            }
+            else if (a == "--duty-pct" && i + 1 < argc) opts.eco_duty_pct = static_cast<uint32_t>(std::stoul(argv[++i]));
         }
         if (opts.model_path.empty()) {
             std::cerr << "[glint] --model <path.gguf> is required\n";
@@ -156,10 +167,13 @@ int main(int argc, char** argv) {
             return 1;
         }
         const auto& dev = eng.device_info();
+        const auto ps = eng.query_power_status();
         std::cout << "[glint] Loaded on " << dev.name
                   << " | Metal4-MPP=" << (dev.metal4_mpp_active ? "ACTIVE" : "FALLBACK")
                   << " | LoRA=" << (eng.has_lora() ? "ON" : "OFF")
-                  << " | DFlash2=" << (eng.has_draft() ? "block16" : "OFF") << "\n";
+                  << " | DFlash2=" << (eng.has_draft() ? "block16" : "OFF")
+                  << " | EcoDuty=" << ps.effective_duty_pct << "% (" << ps.adapter_watts << "W AC, "
+                  << ps.battery_pct << "% batt)\n";
 
         std::string full_prompt;
         if (raw_prompt) {
@@ -235,6 +249,17 @@ int main(int argc, char** argv) {
             else if (a == "--ctx" && i + 1 < argc) opts.max_ctx = static_cast<uint32_t>(std::stoul(argv[++i]));
             else if (a == "--alias" && i + 1 < argc) scfg.model_alias = argv[++i];
             else if (a == "--idle-unload" && i + 1 < argc) scfg.idle_unload_sec = static_cast<uint32_t>(std::stoul(argv[++i]));
+            else if (a == "--eco") {
+                if (i + 1 < argc && argv[i + 1][0] != '-') {
+                    std::string m = argv[++i];
+                    if (m == "auto") opts.eco_mode = glint::EcoMode::Auto;
+                    else if (m == "off") opts.eco_mode = glint::EcoMode::Off;
+                    else opts.eco_mode = glint::EcoMode::On;
+                } else {
+                    opts.eco_mode = glint::EcoMode::Auto;
+                }
+            }
+            else if (a == "--duty-pct" && i + 1 < argc) opts.eco_duty_pct = static_cast<uint32_t>(std::stoul(argv[++i]));
             else if (a == "--prometheus-metrics") scfg.prometheus_metrics = true;
             else if (a == "--no-mpp") opts.use_mpp = false;
         }
