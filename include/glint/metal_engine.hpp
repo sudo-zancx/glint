@@ -42,7 +42,7 @@ struct GenerateParams {
     float    top_p            = 0.95f;
     uint32_t top_k            = 64;
     float    min_p            = 0.05f;
-    float    repeat_penalty   = 1.05f;
+    float    repeat_penalty   = 1.0f;
     bool     use_speculative  = true;
     bool     ignore_eos       = false;
     uint64_t seed             = 42;

@@ -828,7 +828,7 @@ void HttpServer::handle_client(int client_fd) {
         const char* eco_str = (engine_.eco_mode() == EcoMode::Auto) ? "auto"
                             : (engine_.eco_mode() == EcoMode::On ? "on" : "off");
         std::ostringstream js;
-        js << "{\"status\":\"ok\",\"engine\":\"glint\",\"version\":\"0.4.7\",\"device\":\""
+        js << "{\"status\":\"ok\",\"engine\":\"glint\",\"version\":\"0.4.8\",\"device\":\""
            << json_escape(engine_.device_info().name)
            << "\",\"metal4_mpp\":" << (engine_.device_info().metal4_mpp_active ? "true" : "false")
            << ",\"resident\":" << (engine_.is_resident() ? "true" : "false")
@@ -916,7 +916,7 @@ void HttpServer::handle_client(int client_fd) {
         } else {
             std::ostringstream js;
             js << std::fixed << std::setprecision(2)
-               << "{\"engine\":\"glint\",\"version\":\"0.4.7\",\"device\":\""
+               << "{\"engine\":\"glint\",\"version\":\"0.4.8\",\"device\":\""
                << json_escape(engine_.device_info().name)
                << "\",\"metal4_mpp\":" << (engine_.device_info().metal4_mpp_active ? "true" : "false")
                << ",\"resident\":" << (engine_.is_resident() ? "true" : "false")
@@ -982,9 +982,9 @@ void HttpServer::handle_client(int client_fd) {
         if (const JsonVal* tk = req.get("top_k"); tk && tk->is_num()) gp.top_k = static_cast<uint32_t>(std::max(1.0, tk->as_num(64)));
         if (const JsonVal* mp = req.get("min_p"); mp && mp->is_num()) gp.min_p = static_cast<float>(std::clamp(mp->as_num(0.05), 0.0, 1.0));
         else gp.min_p = 0.05f;
-        if (const JsonVal* rp = req.get("repeat_penalty"); rp && rp->is_num()) gp.repeat_penalty = static_cast<float>(std::clamp(rp->as_num(1.05), 1.0, 2.0));
-        else if (const JsonVal* rp2 = req.get("repetition_penalty"); rp2 && rp2->is_num()) gp.repeat_penalty = static_cast<float>(std::clamp(rp2->as_num(1.05), 1.0, 2.0));
-        else gp.repeat_penalty = 1.05f;
+        if (const JsonVal* rp = req.get("repeat_penalty"); rp && rp->is_num()) gp.repeat_penalty = static_cast<float>(std::clamp(rp->as_num(1.0), 1.0, 2.0));
+        else if (const JsonVal* rp2 = req.get("repetition_penalty"); rp2 && rp2->is_num()) gp.repeat_penalty = static_cast<float>(std::clamp(rp2->as_num(1.0), 1.0, 2.0));
+        else gp.repeat_penalty = 1.0f;
         if (const JsonVal* sd = req.get("seed"); sd && sd->is_num()) gp.seed = static_cast<uint64_t>(sd->as_num(42));
         else gp.seed = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
 
