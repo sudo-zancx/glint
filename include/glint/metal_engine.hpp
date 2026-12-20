@@ -1,0 +1,132 @@
+#pragma once
+
+#include "glint/dflash2.hpp"
+#include "glint/gguf.hpp"
+#include "glint/kv_cache.hpp"
+#include "glint/model.hpp"
+#include "glint/tokenizer.hpp"
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace glint {
+
+struct EngineOptions {
+    std::string model_path;
+    std::string draft_path;       // Optional DFlash-2 GGUF (block_size = 16)
+    std::string lora_path;        // Optional Rank-1 LoRA GGUF (fused dot product)
+    std::string kernel_dir;       // Path to src/metal/kernels
+    std::string slot_cache_dir;   // Optional NVMe directory for <150ms KV slot paging
+    uint32_t    max_ctx    = 65536;
+    uint32_t    draft_len  = 15;  // Full DFlash-2 block_size - 1 = 15 tokens/round!
+    bool        use_mpp    = true;
+};
+
+struct GenerateParams {
+    uint32_t max_tokens       = 256;
+    float    temperature      = 0.0f;
+    float    top_p            = 0.95f;
+    uint32_t top_k            = 64;
+    bool     use_speculative  = true;
+    uint64_t seed             = 42;
+};
+
+struct GenerateStats {
+    uint32_t prompt_tokens       = 0;
+    uint32_t cached_tokens       = 0;
+    uint32_t generated_tokens    = 0;
+    double   prefill_ms          = 0.0;
+    double   decode_ms           = 0.0;
+    uint32_t spec_rounds         = 0;
+    uint32_t spec_drafted        = 0;
+    uint32_t spec_accepted       = 0;
+
+    double prefill_tps() const { return prefill_ms > 0.0 ? (prompt_tokens - cached_tokens) * 1000.0 / prefill_ms : 0.0; }
+    double decode_tps()  const { return decode_ms  > 0.0 ? generated_tokens * 1000.0 / decode_ms : 0.0; }
+    double spec_accept_rate() const { return spec_drafted > 0 ? double(spec_accepted) / double(spec_drafted) : 0.0; }
+};
+
+struct MetalDeviceInfo {
+    std::string name;
+    uint64_t    recommended_working_set_bytes = 0;
+    uint64_t    max_buffer_bytes              = 0;
+    bool        unified_memory                = false;
+    bool        metal4_mpp_active             = false;
+    double      shader_compile_ms             = 0.0;
+};
+
+// Kernel-level microbenchmark report (can run standalone with <32 MB RAM!)
+struct KernelBenchReport {
+    double q4k_gemv_gbps         = 0.0; // Effective memory bandwidth for batch=1 Q4_K matvec
+    double q4k_gemm_b16_tflops   = 0.0; // Effective TFLOPS for batch=16 DFlash-2 verify GEMM (Metal 4 MPP)
+    double q4k_gemm_b16_ms       = 0.0; // Single [6656 -> 19968] Q4_K matmul latency at T=16
+    double q4k_gemm_b64_tflops   = 0.0; // Effective TFLOPS for batch=64 prefill GEMM (Metal 4 MPP)
+    double q4k_gemm_b64_ms       = 0.0; // Single [6656 -> 19968] Q4_K matmul latency at T=64
+    double dflash_conv_us        = 0.0; // Fused DFlash-2 dynamic conv1d latency (microseconds)
+    double rms_swiglu_us         = 0.0; // Fused RMSNorm + SwiGLU latency (microseconds)
+    double est_layer_verify_ms   = 0.0; // Projected 52-layer batch=16 verify time
+    double est_code_decode_tps   = 0.0; // Projected tok/s at 12 accepted tokens/round
+    double est_prefill_tps       = 0.0; // Projected prefill tok/s at T=64
+    float  max_abs_err_q4k       = 0.0f;
+    float  max_abs_err_conv      = 0.0f;
+    float  max_abs_err_attn      = 0.0f;
+    float  max_abs_err_lora      = 0.0f;
+};
+
+// Native Apple Silicon Metal 4 inference runtime for Muse Glimmer 1.5 + DFlash-2.
+class MetalEngine {
+public:
+    MetalEngine();
+    ~MetalEngine();
+
+    MetalEngine(const MetalEngine&) = delete;
+    MetalEngine& operator=(const MetalEngine&) = delete;
+
+    // Initializes Metal device and compiles all Metal 4 MPP kernels (requires <20 MB RAM).
+    bool init_metal(const std::string& kernel_dir, bool allow_mpp = true, std::string* err = nullptr);
+
+    // Maps target Muse Glimmer 1.5 + optional DFlash-2 + optional Rank-1 LoRA zero-copy into Unified Memory.
+    bool load(const EngineOptions& opts, std::string* err = nullptr);
+
+    // Runs CPU-vs-Metal numerical parity & real M5 Max kernel throughput microbenchmarks (<32 MB RAM).
+    bool run_kernel_self_test(KernelBenchReport& out, std::string* err = nullptr);
+
+    // Full end-to-end streaming generation (supports DFlash-2 block=16 speculative decoding).
+    bool generate(const std::vector<int32_t>& prompt_tokens,
+                  const GenerateParams& params,
+                  const std::function<bool(int32_t token_id, const std::string& text)>& on_token,
+                  GenerateStats& out_stats,
+                  std::string* err = nullptr);
+
+    const MetalDeviceInfo& device_info() const { return dev_info_; }
+    const GlimmerConfig&   config() const { return cfg_; }
+    const DFlash2Config&   draft_config() const { return draft_cfg_; }
+    const Tokenizer&       tokenizer() const { return tokenizer_; }
+    bool                   has_draft() const { return has_draft_; }
+    bool                   has_lora()  const { return has_lora_; }
+    bool                   is_loaded() const { return loaded_; }
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+
+    MetalDeviceInfo dev_info_;
+    EngineOptions   opts_;
+    GlimmerConfig   cfg_;
+    DFlash2Config   draft_cfg_;
+    KvCacheLayout   kv_layout_;
+    Tokenizer       tokenizer_;
+
+    GgufFile        base_gguf_;
+    GgufFile        draft_gguf_;
+    GgufFile        lora_gguf_;
+
+    bool            has_draft_ = false;
+    bool            has_lora_  = false;
+    bool            loaded_    = false;
+};
+
+} // namespace glint
