@@ -25,7 +25,7 @@ struct AttnParams {
     uint32_t kv_cap;       // ring buffer capacity for SWA (power-of-2: 4096), max_ctx for Global
     uint32_t swa_window;   // 2048 if SWA, 0 if Global
     uint32_t is_causal;    // 1 for target Muse Glimmer, 0 for DFlash-2 bidirectional block
-    uint32_t rope_type;    // 0 = NORM (consecutive pairs, Muse Glimmer), 1 = NEOX (split-half, DFlash-2)
+    uint32_t rope_type;    // 0 = NORM (SWA Muse Glimmer), 1 = NEOX (DFlash-2), 2 = NoPE (Global Muse Glimmer)
     uint32_t num_splits;   // Split-K partitions (1 for short ctx / SWA, 16 for long Global)
     float    rope_base;    // 500000.0
     float    rms_eps;      // 1e-5
@@ -77,12 +77,15 @@ kernel void qk_norm_rope_write_kv_f32(
         buf[tid] = v * inv_rms * qw[tid];
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (tid < half_d) {
+        if (p.rope_type == 2u) {
+            // NoPE (Muse Glimmer 1.5 global attention layers skip RoPE)
+            qh[tid] = buf[tid];
+        } else if (tid < half_d) {
             float freq = pow(p.rope_base, -2.0f * float(tid) / float(p.head_dim));
             float ang  = float(pos) * freq;
             float c = cos(ang), s = sin(ang);
             if (p.rope_type == 0u) {
-                // LLAMA_ROPE_TYPE_NORM: consecutive pairs [2*i, 2*i+1] (Muse Glimmer 1.5)
+                // LLAMA_ROPE_TYPE_NORM: consecutive pairs [2*i, 2*i+1] (Muse Glimmer 1.5 SWA)
                 float x0 = buf[2u * tid];
                 float x1 = buf[2u * tid + 1u];
                 qh[2u * tid]      = x0 * c - x1 * s;
@@ -122,7 +125,10 @@ kernel void qk_norm_rope_write_kv_f32(
         device half* k_dst = (device half*)(kv_base + p.k_cache_off) + uint64_t(slot) * kv_stride + kvh * p.head_dim;
         device half* v_dst = (device half*)(kv_base + p.v_cache_off) + uint64_t(slot) * kv_stride + kvh * p.head_dim;
 
-        if (tid < half_d) {
+        if (p.rope_type == 2u) {
+            // NoPE (Muse Glimmer 1.5 global attention layers skip RoPE)
+            k_dst[tid] = half(buf[tid]);
+        } else if (tid < half_d) {
             float freq = pow(p.rope_base, -2.0f * float(tid) / float(p.head_dim));
             float ang  = float(pos) * freq;
             float c = cos(ang), s = sin(ang);

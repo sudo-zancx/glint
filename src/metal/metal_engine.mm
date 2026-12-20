@@ -740,7 +740,7 @@ struct MetalEngine::Impl {
                 sl.capacity_toks,
                 sl.is_swa ? cfg.sliding_window : 0u,
                 1u, // is_causal
-                0u, // rope_type = NORM (consecutive pairs for Muse Glimmer 1.5)
+                sl.is_swa ? 0u : 2u, // SWA = NORM RoPE, Global = NoPE (per Muse Glimmer 1.5)
                 use_splitk ? kSplitKParts : 1u,
                 sl.is_swa ? cfg.rope_freq_swa : cfg.rope_freq_base,
                 cfg.rms_eps,
@@ -1992,6 +1992,13 @@ bool MetalEngine::generate(const std::vector<int32_t>& prompt_tokens,
         out_stats = GenerateStats{};
         out_stats.prompt_tokens = static_cast<uint32_t>(prompt_tokens.size());
 
+        auto cancelled = [&]() -> bool {
+            return params.should_cancel && params.should_cancel();
+        };
+        if (cancelled()) {
+            return true;
+        }
+
         // 1. Determine reusable KV prefix (with automatic <150ms NVMe .glkv multi-session slot paging!)
         uint32_t lcp = Impl::compute_safe_lcp(impl_->cached_tokens, prompt_tokens, cfg_.sliding_window);
 
@@ -2084,29 +2091,46 @@ bool MetalEngine::generate(const std::vector<int32_t>& prompt_tokens,
         if (lcp == 0) {
             impl_->draft_kv_synced = false;
         }
-        out_stats.cached_tokens = lcp;
-
         const bool use_spec = has_draft_ && params.use_speculative && (params.max_tokens > 1u);
         const uint32_t total_prompt = static_cast<uint32_t>(prompt_tokens.size());
         const uint32_t draft_win_start = (total_prompt > draft_cfg_.sliding_window)
             ? (total_prompt - draft_cfg_.sliding_window)
             : 0u;
 
-        // 2. Prefill remaining prompt tokens (with closed-loop GPU duty-cycle pacing in Eco Mode!)
-        const uint32_t init_duty = query_power_status().effective_duty_pct;
-        const uint32_t prefill_chunk_cap = (init_duty < 100u) ? 128u : kMaxBatchTokens;
+        // If draft KV fell out of sync (e.g. after a mid-prefill cancel), ensure we re-inject
+        // the trailing 2048-token draft window so DFlash-2 speculative decoding stays active!
+        if (use_spec && !impl_->draft_kv_synced && lcp > draft_win_start) {
+            lcp = draft_win_start;
+            impl_->cached_tokens.resize(lcp);
+        }
+        out_stats.cached_tokens = lcp;
 
-        auto eco_pace_sleep = [&](double active_ms, uint32_t duty_pct) {
-            if (duty_pct >= 100u || active_ms <= 0.0) return;
-            const double sleep_ms = active_ms * double(100u - duty_pct) / double(duty_pct);
-            if (sleep_ms >= 1.0) {
-                std::this_thread::sleep_for(std::chrono::microseconds(static_cast<int64_t>(sleep_ms * 1000.0)));
+        // 2. Prefill remaining prompt tokens (with full 512-tok chunks for 4x lower DRAM energy + cancel-aware eco pacing)
+        uint32_t cur_duty = query_power_status().effective_duty_pct;
+        const uint32_t prefill_chunk_cap = kMaxBatchTokens;
+
+        auto eco_pace_sleep = [&](double active_ms, uint32_t duty_pct) -> bool {
+            if (duty_pct >= 100u || active_ms <= 0.0) return !cancelled();
+            double rem_ms = active_ms * double(100u - duty_pct) / double(duty_pct);
+            while (rem_ms >= 1.0) {
+                if (cancelled()) return false;
+                const double slice = std::min(rem_ms, 50.0);
+                std::this_thread::sleep_for(std::chrono::microseconds(static_cast<int64_t>(slice * 1000.0)));
+                rem_ms -= slice;
             }
+            return !cancelled();
         };
 
         auto t_prefill_0 = std::chrono::steady_clock::now();
         uint32_t pos = lcp;
         while (pos < total_prompt) {
+            if (cancelled()) {
+                if (pos > lcp) {
+                    impl_->cached_tokens.assign(prompt_tokens.begin(), prompt_tokens.begin() + pos);
+                    impl_->draft_kv_synced = false;
+                }
+                return true;
+            }
             const uint32_t chunk = std::min<uint32_t>(prefill_chunk_cap, total_prompt - pos);
             const bool is_last   = (pos + chunk == total_prompt);
             const bool need_draft_inj = use_spec && ((pos + chunk) > draft_win_start);
@@ -2129,16 +2153,23 @@ bool MetalEngine::generate(const std::vector<int32_t>& prompt_tokens,
                 return false;
             }
             auto cb_t1 = std::chrono::steady_clock::now();
-            if (!is_last && init_duty < 100u) {
-                eco_pace_sleep(std::chrono::duration<double, std::milli>(cb_t1 - cb_t0).count(), init_duty);
-            }
             pos += chunk;
+            cur_duty = query_power_status().effective_duty_pct;
+            if (!is_last && cur_duty < 100u) {
+                const double active_ms  = std::chrono::duration<double, std::milli>(cb_t1 - cb_t0).count();
+                const double nominal_ms = double(chunk) * 2.6;
+                if (!eco_pace_sleep(std::min(active_ms, nominal_ms), cur_duty)) {
+                    impl_->cached_tokens.assign(prompt_tokens.begin(), prompt_tokens.begin() + pos);
+                    impl_->draft_kv_synced = false;
+                    return true;
+                }
+            }
         }
         auto t_prefill_1 = std::chrono::steady_clock::now();
         out_stats.prefill_ms = std::chrono::duration<double, std::milli>(t_prefill_1 - t_prefill_0).count();
 
         impl_->cached_tokens = prompt_tokens;
-        if (use_spec && lcp == 0) {
+        if (use_spec && lcp <= draft_win_start) {
             impl_->draft_kv_synced = true;
         }
 
@@ -2191,6 +2222,8 @@ bool MetalEngine::generate(const std::vector<int32_t>& prompt_tokens,
             double prof_draft_ms = 0.0, prof_verify_ms = 0.0, prof_cpu_ms = 0.0;
             uint32_t pending_inj_m = 0;
             uint32_t pending_inj_pos = 0;
+            double eco_burst_active_ms = 0.0;
+            uint32_t eco_burst_rounds = 0;
 
             while (out_stats.generated_tokens < params.max_tokens &&
                    committed_len + B < kv_layout_.max_ctx) {
@@ -2309,14 +2342,22 @@ bool MetalEngine::generate(const std::vector<int32_t>& prompt_tokens,
                         break;
                     }
                 }
-                if (!keep_going) break;
+                if (!keep_going || cancelled()) break;
                 anchor_tok = vr.accepted_tokens.back();
-                if (init_duty < 100u) {
-                    const uint32_t cur_duty = ((out_stats.spec_rounds & 15u) == 0u)
-                                            ? query_power_status().effective_duty_pct
-                                            : init_duty;
-                    const double round_active_ms = (prof_draft_ms + prof_verify_ms) / double(out_stats.spec_rounds);
-                    eco_pace_sleep(round_active_ms, cur_duty);
+                if ((out_stats.spec_rounds & 7u) == 0u) {
+                    cur_duty = query_power_status().effective_duty_pct;
+                }
+                if (cur_duty < 100u) {
+                    // Burst 4 speculative rounds at full boost clock before resting so macOS DVFS
+                    // never gets trapped in a 350 MHz low-clock death spiral!
+                    const double avg_round_ms = (prof_draft_ms + prof_verify_ms) / double(out_stats.spec_rounds);
+                    eco_burst_active_ms += std::min(avg_round_ms, 130.0);
+                    eco_burst_rounds++;
+                    if (eco_burst_rounds >= 4u) {
+                        if (!eco_pace_sleep(eco_burst_active_ms, cur_duty)) break;
+                        eco_burst_active_ms = 0.0;
+                        eco_burst_rounds = 0u;
+                    }
                 }
             }
 
@@ -2361,10 +2402,13 @@ bool MetalEngine::generate(const std::vector<int32_t>& prompt_tokens,
                 int32_t tok = sample_token_logits(row, cfg_.vocab_size,
                                                   params.temperature, params.top_k, params.top_p, step_rng());
                 if (is_stop_tok(tok)) break;
-                if (!emit_tok(tok)) break;
+                if (!emit_tok(tok) || cancelled()) break;
                 anchor_tok = tok;
-                if (init_duty < 100u) {
-                    eco_pace_sleep(48.0, init_duty);
+                if ((out_stats.generated_tokens & 7u) == 0u) {
+                    cur_duty = query_power_status().effective_duty_pct;
+                }
+                if (cur_duty < 100u) {
+                    if (!eco_pace_sleep(48.0, cur_duty)) break;
                 }
             }
         }

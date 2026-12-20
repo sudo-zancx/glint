@@ -16,6 +16,7 @@
 #if !defined(_WIN32)
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -470,6 +471,27 @@ struct GlimmerStreamParser {
 // POSIX Socket HTTP/1.1 Transport Helpers
 // ============================================================================
 
+bool is_client_disconnected(int fd) {
+#if !defined(_WIN32)
+    struct pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    int r = ::poll(&pfd, 1, 0);
+    if (r < 0) return true;
+    if (r == 0) return false;
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return true;
+    if (pfd.revents & POLLIN) {
+        char b = 0;
+        ssize_t n = ::recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n == 0) return true; // Peer sent FIN
+    }
+    return false;
+#else
+    (void)fd;
+    return false;
+#endif
+}
+
 bool send_all(int fd, const std::string& data) {
 #if !defined(_WIN32)
     size_t sent = 0;
@@ -752,7 +774,7 @@ void HttpServer::handle_client(int client_fd) {
         const char* eco_str = (engine_.eco_mode() == EcoMode::Auto) ? "auto"
                             : (engine_.eco_mode() == EcoMode::On ? "on" : "off");
         std::ostringstream js;
-        js << "{\"status\":\"ok\",\"engine\":\"glint\",\"version\":\"0.4.1\",\"device\":\""
+        js << "{\"status\":\"ok\",\"engine\":\"glint\",\"version\":\"0.4.3\",\"device\":\""
            << json_escape(engine_.device_info().name)
            << "\",\"metal4_mpp\":" << (engine_.device_info().metal4_mpp_active ? "true" : "false")
            << ",\"resident\":" << (engine_.is_resident() ? "true" : "false")
@@ -840,7 +862,7 @@ void HttpServer::handle_client(int client_fd) {
         } else {
             std::ostringstream js;
             js << std::fixed << std::setprecision(2)
-               << "{\"engine\":\"glint\",\"version\":\"0.4.1\",\"device\":\""
+               << "{\"engine\":\"glint\",\"version\":\"0.4.3\",\"device\":\""
                << json_escape(engine_.device_info().name)
                << "\",\"metal4_mpp\":" << (engine_.device_info().metal4_mpp_active ? "true" : "false")
                << ",\"resident\":" << (engine_.is_resident() ? "true" : "false")
@@ -1015,13 +1037,35 @@ void HttpServer::handle_client(int client_fd) {
 
             // Initial role chunk
             bool alive = emit_sse("{\"role\":\"assistant\"}");
+            auto last_wire_tp = std::chrono::steady_clock::now();
+
+            auto emit_sse_tracked = [&](const std::string& dj) -> bool {
+                last_wire_tp = std::chrono::steady_clock::now();
+                return emit_sse(dj);
+            };
+
+            gp.should_cancel = [&]() -> bool {
+                if (!alive || is_client_disconnected(client_fd)) {
+                    alive = false;
+                    return true;
+                }
+                auto now_tp = std::chrono::steady_clock::now();
+                if (std::chrono::duration<double>(now_tp - last_wire_tp).count() >= 4.0) {
+                    last_wire_tp = now_tp;
+                    if (!send_all(client_fd, ": keepalive\n\n")) {
+                        alive = false;
+                        return true;
+                    }
+                }
+                return false;
+            };
 
             GlimmerStreamParser parser;
             parser.on_reasoning = [&](const std::string& r) {
-                if (alive && !r.empty()) alive = emit_sse("{\"reasoning_content\":\"" + json_escape(r) + "\"}");
+                if (alive && !r.empty()) alive = emit_sse_tracked("{\"reasoning_content\":\"" + json_escape(r) + "\"}");
             };
             parser.on_content = [&](const std::string& c) {
-                if (alive && !c.empty()) alive = emit_sse("{\"content\":\"" + json_escape(c) + "\"}");
+                if (alive && !c.empty()) alive = emit_sse_tracked("{\"content\":\"" + json_escape(c) + "\"}");
             };
             parser.on_tool_call = [&](int idx, const ToolCall& tc) {
                 if (!alive) return;
@@ -1029,7 +1073,7 @@ void HttpServer::handle_client(int client_fd) {
                 dj << "{\"tool_calls\":[{\"index\":" << idx << ",\"id\":\"" << json_escape(tc.id)
                    << "\",\"type\":\"function\",\"function\":{\"name\":\"" << json_escape(tc.name)
                    << "\",\"arguments\":\"" << json_escape(tc.arguments_json) << "\"}}]}";
-                alive = emit_sse(dj.str());
+                alive = emit_sse_tracked(dj.str());
             };
 
             GenerateStats stats;
@@ -1076,6 +1120,9 @@ void HttpServer::handle_client(int client_fd) {
         }
 
         // Non-streaming chat or raw completion
+        gp.should_cancel = [&]() -> bool {
+            return is_client_disconnected(client_fd);
+        };
         GenerateStats stats;
         std::string err;
         GlimmerStreamParser parser;

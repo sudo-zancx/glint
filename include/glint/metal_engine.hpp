@@ -44,6 +44,7 @@ struct GenerateParams {
     bool     use_speculative  = true;
     bool     ignore_eos       = false;
     uint64_t seed             = 42;
+    std::function<bool()> should_cancel; // Optional live disconnect / abort check
 };
 
 struct TokenLogprob {
