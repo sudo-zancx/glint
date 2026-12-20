@@ -12,14 +12,17 @@ struct ServerConfig {
     std::string host = "0.0.0.0";
     uint16_t    port = 8089;
     std::string model_alias = "muse-glimmer-1.5";
+    bool        prometheus_metrics = false;
 };
 
-// Minimal zero-dependency OpenAI-compatible HTTP/SSE server.
+// Zero-dependency OpenAI-compatible HTTP/1.1 + SSE streaming server.
 // Endpoints:
 //   GET  /health
 //   GET  /metrics
 //   GET  /v1/models
-//   POST /v1/chat/completions (streaming SSE & non-streaming)
+//   POST /tokenize
+//   POST /completion & /v1/completions
+//   POST /v1/chat/completions (streaming SSE & non-streaming, tools, reasoning)
 class HttpServer {
 public:
     HttpServer(MetalEngine& engine, const ServerConfig& cfg);

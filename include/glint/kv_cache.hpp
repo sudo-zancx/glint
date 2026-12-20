@@ -33,7 +33,7 @@ struct KvCacheLayout {
     size_t   global_bytes    = 0;
     std::vector<KvLayerSlice> layers;
 
-    static KvCacheLayout build(const GlimmerConfig& cfg, uint32_t max_ctx);
+    static KvCacheLayout build(const GlimmerConfig& cfg, uint32_t max_ctx, uint32_t swa_pad = 0);
 };
 
 // Binary NVMe slot snapshot for <150 ms session switching instead of 80-100 s re-prefill.

@@ -13,8 +13,11 @@ void print_usage() {
         << "Usage:\n"
         << "  glint bench   [--kernels <dir>] [--no-mpp]\n"
         << "  glint inspect <model.gguf> [draft.gguf] [lora.gguf]\n"
+        << "  glint run     --model <model.gguf> [--draft <dflash2.gguf>] [--lora <lora.gguf>]\n"
+        << "                [--kernels <dir>] [--prompt <text>] [--max-tokens 64] [--temp 0.0]\n"
+        << "                [--no-spec] [--parity] [--ctx 65536] [--raw]\n"
         << "  glint serve   --model <model.gguf> [--draft <dflash2.gguf>] [--lora <lora.gguf>]\n"
-        << "                [--kernels <dir>] [--port 8089] [--ctx 65536]\n";
+        << "                [--kernels <dir>] [--port 8089] [--ctx 65536] [--slot-dir <dir>]\n";
 }
 
 int cmd_bench(const std::string& kernel_dir, bool use_mpp) {
@@ -113,6 +116,109 @@ int main(int argc, char** argv) {
         return cmd_inspect(argc, argv);
     }
 
+    if (cmd == "run") {
+        glint::EngineOptions opts;
+        opts.kernel_dir = kernel_dir;
+        glint::GenerateParams gp;
+        gp.max_tokens = 64;
+        gp.temperature = 0.0f;
+        std::string prompt = "The capital of France is";
+        bool raw_prompt = false;
+        bool check_parity = false;
+        uint32_t repeat_prompt = 1;
+
+        for (int i = 2; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a == "--model" && i + 1 < argc) opts.model_path = argv[++i];
+            else if (a == "--draft" && i + 1 < argc) opts.draft_path = argv[++i];
+            else if (a == "--lora" && i + 1 < argc) opts.lora_path = argv[++i];
+            else if (a == "--kernels" && i + 1 < argc) opts.kernel_dir = argv[++i];
+            else if (a == "--prompt" && i + 1 < argc) prompt = argv[++i];
+            else if (a == "--max-tokens" && i + 1 < argc) gp.max_tokens = static_cast<uint32_t>(std::stoul(argv[++i]));
+            else if (a == "--temp" && i + 1 < argc) gp.temperature = std::stof(argv[++i]);
+            else if (a == "--ctx" && i + 1 < argc) opts.max_ctx = static_cast<uint32_t>(std::stoul(argv[++i]));
+            else if (a == "--repeat" && i + 1 < argc) repeat_prompt = static_cast<uint32_t>(std::stoul(argv[++i]));
+            else if (a == "--no-spec") gp.use_speculative = false;
+            else if (a == "--no-mpp") opts.use_mpp = false;
+            else if (a == "--ignore-eos") gp.ignore_eos = true;
+            else if (a == "--raw") raw_prompt = true;
+            else if (a == "--parity") check_parity = true;
+        }
+        if (opts.model_path.empty()) {
+            std::cerr << "[glint] --model <path.gguf> is required\n";
+            return 1;
+        }
+
+        glint::MetalEngine eng;
+        std::string err;
+        if (!eng.load(opts, &err)) {
+            std::cerr << "[glint] Load failed: " << err << "\n";
+            return 1;
+        }
+        const auto& dev = eng.device_info();
+        std::cout << "[glint] Loaded on " << dev.name
+                  << " | Metal4-MPP=" << (dev.metal4_mpp_active ? "ACTIVE" : "FALLBACK")
+                  << " | LoRA=" << (eng.has_lora() ? "ON" : "OFF")
+                  << " | DFlash2=" << (eng.has_draft() ? "block16" : "OFF") << "\n";
+
+        std::string full_prompt;
+        if (raw_prompt) {
+            for (uint32_t r = 0; r < repeat_prompt; ++r) full_prompt += prompt;
+        } else {
+            std::string body;
+            for (uint32_t r = 0; r < repeat_prompt; ++r) body += prompt;
+            glint::ChatMessage um;
+            um.role = "user";
+            um.content = body;
+            full_prompt = eng.tokenizer().format_chat({um}, true, "low");
+        }
+        auto toks = eng.tokenizer().encode(full_prompt, true);
+        std::cout << "[glint] Prompt tokens (" << toks.size() << "):";
+        for (size_t i = 0; i < std::min<size_t>(toks.size(), 12); ++i) std::cout << " " << toks[i];
+        if (toks.size() > 12) std::cout << " ...";
+        std::cout << "\n";
+
+        if (check_parity) {
+            std::vector<glint::TokenLogprob> top;
+            if (!eng.eval_prompt_top_logprobs(toks, 5, top, &err)) {
+                std::cerr << "[glint] Parity eval failed: " << err << "\n";
+                return 1;
+            }
+            std::cout << "[glint] Top-5 next-token logprobs:\n";
+            for (const auto& t : top) {
+                std::cout << "  id=" << std::setw(6) << t.id
+                          << " logprob=" << std::fixed << std::setprecision(4) << t.logprob
+                          << " text='" << eng.tokenizer().decode_token(t.id) << "'\n";
+            }
+            eng.reset_kv_cache();
+        }
+
+        glint::GenerateStats st;
+        std::cout << "[glint] Output: " << std::flush;
+        bool ok = eng.generate(toks, gp, [&](int32_t /*id*/, const std::string& piece) {
+            std::cout << piece << std::flush;
+            return true;
+        }, st, &err);
+        std::cout << "\n";
+        if (!ok) {
+            std::cerr << "[glint] Generate failed: " << err << "\n";
+            return 1;
+        }
+        std::cout << std::fixed << std::setprecision(2)
+                  << "[glint] Stats: prompt=" << st.prompt_tokens
+                  << " (cached=" << st.cached_tokens << ") in " << st.prefill_ms << " ms ("
+                  << st.prefill_tps() << " tok/s) | gen=" << st.generated_tokens
+                  << " in " << st.decode_ms << " ms (" << st.decode_tps() << " tok/s)";
+        if (st.spec_rounds > 0) {
+            std::cout << " | DFlash2 rounds=" << st.spec_rounds
+                      << " accept=" << st.spec_accepted << "/" << st.spec_drafted
+                      << " (" << (st.spec_accept_rate() * 100.0) << "%, mean_len="
+                      << (double(st.spec_accepted + st.spec_rounds) / double(st.spec_rounds)) << ")";
+        }
+        std::cout << "\n";
+        return 0;
+    }
+
     if (cmd == "serve") {
         glint::EngineOptions opts;
         opts.kernel_dir = kernel_dir;
@@ -123,8 +229,12 @@ int main(int argc, char** argv) {
             else if (a == "--draft" && i + 1 < argc) opts.draft_path = argv[++i];
             else if (a == "--lora" && i + 1 < argc) opts.lora_path = argv[++i];
             else if (a == "--kernels" && i + 1 < argc) opts.kernel_dir = argv[++i];
+            else if (a == "--slot-dir" && i + 1 < argc) opts.slot_cache_dir = argv[++i];
+            else if (a == "--host" && i + 1 < argc) scfg.host = argv[++i];
             else if (a == "--port" && i + 1 < argc) scfg.port = static_cast<uint16_t>(std::stoi(argv[++i]));
             else if (a == "--ctx" && i + 1 < argc) opts.max_ctx = static_cast<uint32_t>(std::stoul(argv[++i]));
+            else if (a == "--alias" && i + 1 < argc) scfg.model_alias = argv[++i];
+            else if (a == "--prometheus-metrics") scfg.prometheus_metrics = true;
             else if (a == "--no-mpp") opts.use_mpp = false;
         }
         if (opts.model_path.empty()) {

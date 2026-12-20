@@ -115,8 +115,11 @@ int main(int argc, char** argv) {
             bool ok = eng.run_kernel_self_test(rpt, &err);
             CHECK(ok, "Metal 4 GPU kernel self-test execution");
             CHECK(rpt.max_abs_err_q4k < 1.5e-2f, "Q4_K Metal 4 MPP B=16 GEMM FP16 parity (< 1.5e-2)");
+            CHECK(rpt.max_abs_err_swiglu < 1e-3f, "Fused FFN Gate+Up+SwiGLU Metal 4 MPP exact FP16 parity (< 1e-3 rel)");
+            CHECK(rpt.max_abs_err_bf16 < 1.5e-2f, "BF16 Metal 4 MPP B=16 GEMM parity (< 1.5e-2)");
             CHECK(rpt.max_abs_err_lora < 1e-3f, "Q4_K GEMV + fused Rank-1 LoRA parity (< 1e-3)");
             CHECK(rpt.max_abs_err_conv < 1e-5f, "DFlash-2 fused dynamic conv1d parity (< 1e-5)");
+            CHECK(rpt.max_abs_err_attn < 2e-3f, "FlashAttention-2 + Split-K + sigmoid gate parity (< 2e-3)");
             CHECK(rpt.q4k_gemm_b64_tflops > 1.0, "Metal 4 MPP Q4_K prefill achieves > 1 TFLOPS");
         } else {
             std::cerr << "  Metal init error: " << err << "\n";

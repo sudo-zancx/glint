@@ -9,10 +9,25 @@
 
 namespace glint {
 
+struct ToolCall {
+    std::string id;
+    std::string name;
+    std::string arguments_json; // Raw JSON object string
+};
+
+struct ToolDef {
+    std::string name;
+    std::string description;
+    std::string parameters_json; // Raw JSON schema string
+};
+
 struct ChatMessage {
     std::string role;
     std::string content;
     std::string reasoning_content;
+    std::string name;
+    std::string tool_call_id;
+    std::vector<ToolCall> tool_calls;
 };
 
 // Fast byte-level BPE tokenizer loaded directly from Muse Glimmer 1.5 GGUF metadata.
@@ -27,7 +42,8 @@ public:
     // Renders Muse Glimmer 1.5 native chat template (<|start|>role<|message|>...<|eot|>)
     std::string format_chat(const std::vector<ChatMessage>& messages,
                             bool add_generation_prompt = true,
-                            const std::string& reasoning_effort = "medium") const;
+                            const std::string& reasoning_effort = "medium",
+                            const std::vector<ToolDef>& tools = {}) const;
 
     uint32_t vocab_size() const { return static_cast<uint32_t>(id_to_piece_.size()); }
     int32_t  bos_id() const { return bos_id_; }

@@ -67,7 +67,7 @@ struct DFlash2Config {
     static DFlash2Config from_gguf(const GgufFile& f);
 };
 
-// Rank-1 LoRA adapter pair (e.g. AtomicChat Uncensored LoRA: y += alpha * (x . a) * b)
+// Rank-1 LoRA adapter pair (y += alpha * (x . a) * b)
 struct Rank1LoraPair {
     const TensorInfo* a = nullptr; // [K, 1] F32
     const TensorInfo* b = nullptr; // [1, N] F32

@@ -243,7 +243,7 @@ kernel void q4k_gemm_b16_f32(
     constexpr auto desc = matmul2d_descriptor(16, 64, 64, false, true, false,
                                               matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<4>> mm;
-    auto acc = mm.get_destination_cooperative_tensor<
+    auto acc = mm.template get_destination_cooperative_tensor<
         tensor<device half, dextents<int, 2>, tensor_inline>,
         tensor<threadgroup half, dextents<int, 2>, tensor_inline>,
         float>();
@@ -330,7 +330,7 @@ kernel void q4k_gemm_b64_f32(
     constexpr auto desc = matmul2d_descriptor(64, 64, 64, false, true, false,
                                               matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<4>> mm;
-    auto acc = mm.get_destination_cooperative_tensor<
+    auto acc = mm.template get_destination_cooperative_tensor<
         tensor<device half, dextents<int, 2>, tensor_inline>,
         tensor<threadgroup half, dextents<int, 2>, tensor_inline>,
         float>();
@@ -430,4 +430,729 @@ kernel void apply_rank1_lora_f32(
     for (uint n = tid; n < p.N; n += 256u) {
         yt[n] = fma(coeff, B[n], yt[n]);
     }
+}
+
+// ----------------------------------------------------------------------------
+// 4b. Batched Rank-1 LoRA Epilogue reading device half X directly
+//     Dispatch: grid = (T, 1, 1), threadgroup = (256, 1, 1)
+// ----------------------------------------------------------------------------
+kernel void apply_rank1_lora_f16_f32(
+    device const half*     X         [[buffer(0)]],
+    device float*          Y         [[buffer(1)]],
+    device const uchar*    lora_base [[buffer(2)]],
+    constant Q4KMatParams& p         [[buffer(3)]],
+    uint                   t         [[threadgroup_position_in_grid]],
+    uint                   tid       [[thread_index_in_threadgroup]])
+{
+    if (t >= p.T || !p.has_lora) return;
+    device const float* A = (device const float*)(lora_base + p.lora_a_off);
+    device const float* B = (device const float*)(lora_base + p.lora_b_off);
+    device const half*  xt = X + uint64_t(t) * p.K;
+    device float*       yt = Y + uint64_t(t) * p.N;
+
+    float partial = 0.0f;
+    for (uint k = tid; k < p.K; k += 256u) {
+        partial = fma(float(xt[k]), A[k], partial);
+    }
+    partial = simd_sum(partial);
+
+    threadgroup float sg_sums[8];
+    if ((tid & 31u) == 0u) sg_sums[tid >> 5u] = partial;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float dot_v = (tid < 8u) ? sg_sums[tid] : 0.0f;
+    dot_v = simd_sum(dot_v);
+    threadgroup float s_coeff;
+    if (tid == 0u) s_coeff = p.lora_scale * dot_v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float coeff = s_coeff;
+    for (uint n = tid; n < p.N; n += 256u) {
+        yt[n] = fma(coeff, B[n], yt[n]);
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 5. Batch-1 Q4_K GEMV reading device half X directly + Fused Rank-1 LoRA
+//    Eliminates F16->F32 casts between norm/activation and single-token GEMV.
+//    Dispatch: grid = ((N + 7) / 8, 1, 1), threadgroup = (128, 1, 1)
+// ----------------------------------------------------------------------------
+kernel void q4k_gemv_f16_f32(
+    device const uchar*     w_base    [[buffer(0)]],
+    device const half*      X         [[buffer(1)]],
+    device float*           Y         [[buffer(2)]],
+    device const uchar*     lora_base [[buffer(3)]],
+    constant Q4KMatParams&  p         [[buffer(4)]],
+    uint                    tgid      [[threadgroup_position_in_grid]],
+    uint                    sgid      [[simdgroup_index_in_threadgroup]],
+    uint                    lane      [[thread_index_in_simdgroup]])
+{
+    const uint row0 = tgid * 8u + sgid * 2u;
+    const uint row1 = row0 + 1u;
+    if (row0 >= p.N) return;
+
+    const uint n_blocks = p.K / 256u;
+    const uint c        = lane >> 3u;
+    const uint l8       = lane & 7u;
+
+    device const BlockQ4K* blks0 = (device const BlockQ4K*)(w_base + p.w_off) + uint64_t(row0) * n_blocks;
+    device const BlockQ4K* blks1 = (row1 < p.N)
+        ? ((device const BlockQ4K*)(w_base + p.w_off) + uint64_t(row1) * n_blocks)
+        : blks0;
+    device const float* lora_a = p.has_lora ? (device const float*)(lora_base + p.lora_a_off) : nullptr;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float lora_dot = 0.0f;
+
+    for (uint b = 0; b < n_blocks; ++b) {
+        const uint x_off = b * 256u + c * 64u + l8 * 4u;
+        const float4 x_lo = float4(*(device const half4*)(X + x_off));
+        const float4 x_hi = float4(*(device const half4*)(X + x_off + 32u));
+
+        if (p.has_lora) {
+            const float4 a_lo = *(device const float4*)(lora_a + x_off);
+            const float4 a_hi = *(device const float4*)(lora_a + x_off + 32u);
+            lora_dot += dot(x_lo, a_lo) + dot(x_hi, a_hi);
+        }
+
+        {
+            device const BlockQ4K& blk = blks0[b];
+            const float d = float(blk.d), dm = float(blk.dmin);
+            float sc0, mn0, sc1, mn1;
+            decode_q4k_scale_pair(blk.scales, c, sc0, mn0, sc1, mn1);
+            const uint32_t q4 = ((device const uint32_t*)(blk.qs + c * 32u))[l8];
+
+            float4 q_lo = float4(float(q4 & 0x0Fu), float((q4 >> 8u) & 0x0Fu),
+                                 float((q4 >> 16u) & 0x0Fu), float((q4 >> 24u) & 0x0Fu));
+            float4 q_hi = float4(float((q4 >> 4u) & 0x0Fu), float((q4 >> 12u) & 0x0Fu),
+                                 float((q4 >> 20u) & 0x0Fu), float((q4 >> 28u) & 0x0Fu));
+            acc0 += dot(fma(q_lo, float4(d * sc0), float4(-dm * mn0)), x_lo)
+                  + dot(fma(q_hi, float4(d * sc1), float4(-dm * mn1)), x_hi);
+        }
+
+        if (row1 < p.N) {
+            device const BlockQ4K& blk = blks1[b];
+            const float d = float(blk.d), dm = float(blk.dmin);
+            float sc0, mn0, sc1, mn1;
+            decode_q4k_scale_pair(blk.scales, c, sc0, mn0, sc1, mn1);
+            const uint32_t q4 = ((device const uint32_t*)(blk.qs + c * 32u))[l8];
+
+            float4 q_lo = float4(float(q4 & 0x0Fu), float((q4 >> 8u) & 0x0Fu),
+                                 float((q4 >> 16u) & 0x0Fu), float((q4 >> 24u) & 0x0Fu));
+            float4 q_hi = float4(float((q4 >> 4u) & 0x0Fu), float((q4 >> 12u) & 0x0Fu),
+                                 float((q4 >> 20u) & 0x0Fu), float((q4 >> 28u) & 0x0Fu));
+            acc1 += dot(fma(q_lo, float4(d * sc0), float4(-dm * mn0)), x_lo)
+                  + dot(fma(q_hi, float4(d * sc1), float4(-dm * mn1)), x_hi);
+        }
+    }
+
+    acc0 = simd_sum(acc0);
+    acc1 = simd_sum(acc1);
+    if (p.has_lora) lora_dot = simd_sum(lora_dot);
+
+    if (lane == 0u) {
+        if (p.has_lora) {
+            device const float* lora_b = (device const float*)(lora_base + p.lora_b_off);
+            const float coeff = p.lora_scale * lora_dot;
+            Y[row0] = fma(coeff, lora_b[row0], acc0);
+            if (row1 < p.N) Y[row1] = fma(coeff, lora_b[row1], acc1);
+        } else {
+            Y[row0] = acc0;
+            if (row1 < p.N) Y[row1] = acc1;
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 6. Q4_K Token Embedding Lookup + Optional Rank-1 LoRA
+//    token_embd.weight is [K=6656, V=202048] Q4_K.
+//    lora_a is [1, V] F32, lora_b is [1, K] F32.
+//    Dispatch: grid = (K / 256, T, 1), threadgroup = (128, 1, 1)
+// ----------------------------------------------------------------------------
+struct Q4KEmbedParams {
+    uint64_t w_off;
+    uint64_t lora_a_off;
+    uint64_t lora_b_off;
+    uint32_t T;
+    uint32_t K;
+    uint32_t has_lora;
+    float    lora_scale;
+};
+
+kernel void q4k_embed_lookup_f32(
+    device const uchar*      w_base    [[buffer(0)]],
+    device const int32_t*    tokens    [[buffer(1)]],
+    device float*            Out       [[buffer(2)]],
+    device const uchar*      lora_base [[buffer(3)]],
+    constant Q4KEmbedParams& p         [[buffer(4)]],
+    uint2                    tgid      [[threadgroup_position_in_grid]],
+    uint                     tid       [[thread_index_in_threadgroup]])
+{
+    const uint b = tgid.x;
+    const uint t = tgid.y;
+    const uint n_blocks = p.K / 256u;
+    if (b >= n_blocks || t >= p.T) return;
+
+    const uint tok = uint(tokens[t]);
+    device const BlockQ4K& blk = ((device const BlockQ4K*)(w_base + p.w_off))[uint64_t(tok) * n_blocks + b];
+
+    const uint c = tid >> 5u;  // 0..3
+    const uint l = tid & 31u;  // 0..31
+
+    const float d  = float(blk.d);
+    const float dm = float(blk.dmin);
+    float sc0, mn0, sc1, mn1;
+    decode_q4k_scale_pair(blk.scales, c, sc0, mn0, sc1, mn1);
+
+    const uchar q = blk.qs[c * 32u + l];
+    float v0 = fma(d * sc0, float(q & 0x0Fu), -dm * mn0);
+    float v1 = fma(d * sc1, float(q >> 4u),   -dm * mn1);
+
+    const uint k0 = b * 256u + c * 64u + l;
+    const uint k1 = k0 + 32u;
+
+    if (p.has_lora) {
+        device const float* lora_a = (device const float*)(lora_base + p.lora_a_off);
+        device const float* lora_b = (device const float*)(lora_base + p.lora_b_off);
+        const float coeff = p.lora_scale * lora_a[tok];
+        v0 = fma(coeff, lora_b[k0], v0);
+        v1 = fma(coeff, lora_b[k1], v1);
+    }
+
+    device float* dst = Out + uint64_t(t) * p.K;
+    dst[k0] = v0;
+    dst[k1] = v1;
+}
+
+// ----------------------------------------------------------------------------
+// 7. BF16 Tiled GEMM (16x64x64 Metal 4 MPP) for DFlash-2 Conv & Selector Projs
+//    W_bf16 is [N, K] row-major uint16_t BF16 (K, N multiples of 64).
+//    Dispatch: grid = ((N + 63)/64, (T + 15)/16, 1), threadgroup = (128, 1, 1)
+// ----------------------------------------------------------------------------
+inline float bf16_to_f32_dev(uint16_t b) {
+    return as_type<float>(uint32_t(b) << 16u);
+}
+
+kernel void bf16_gemm_b16_f32(
+    device const uchar*     w_base    [[buffer(0)]],
+    device const half*      X_f16     [[buffer(1)]],
+    device float*           Y         [[buffer(2)]],
+    constant Q4KMatParams&  p         [[buffer(3)]],
+    uint2                   tgid      [[threadgroup_position_in_grid]],
+    uint                    tid       [[thread_index_in_threadgroup]])
+{
+    threadgroup half Bs[64u * 64u];
+
+    const uint n0 = tgid.x * 64u;
+    const uint t0 = tgid.y * 16u;
+    device const uint16_t* W = (device const uint16_t*)(w_base + p.w_off);
+
+#if defined(GLINT_HAS_MPP) && GLINT_HAS_MPP
+    constexpr auto desc = matmul2d_descriptor(16, 64, 64, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> mm;
+    auto acc = mm.template get_destination_cooperative_tensor<
+        tensor<device half, dextents<int, 2>, tensor_inline>,
+        tensor<threadgroup half, dextents<int, 2>, tensor_inline>,
+        float>();
+    #pragma clang loop unroll(full)
+    for (unsigned short i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    }
+
+    const uint T_pad = ((p.T + 15u) / 16u) * 16u;
+    auto tX = tensor<device half, dextents<int, 2>, tensor_inline>(
+        const_cast<device half*>(X_f16), dextents<int, 2>(int(p.K), int(T_pad)));
+    auto tB = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(Bs, dextents<int, 2>(64, 64));
+
+    const uint l16 = tid & 15u;  // 0..15 -> 4 bf16 elems = 64 cols
+    const uint base_r = tid >> 4u; // 0..7 (8 rows/pass x 8 passes = 64 rows)
+
+    for (uint k0 = 0; k0 < p.K; k0 += 64u) {
+        #pragma clang loop unroll(full)
+        for (uint pass = 0; pass < 8u; ++pass) {
+            const uint ln = base_r + pass * 8u;
+            const uint gn = n0 + ln;
+            threadgroup half4* dst = (threadgroup half4*)(Bs + ln * 64u + l16 * 4u);
+            if (gn < p.N) {
+                device const uint16_t* wr = W + uint64_t(gn) * p.K + k0 + l16 * 4u;
+                *dst = half4(half(bf16_to_f32_dev(wr[0])),
+                             half(bf16_to_f32_dev(wr[1])),
+                             half(bf16_to_f32_dev(wr[2])),
+                             half(bf16_to_f32_dev(wr[3])));
+            } else {
+                *dst = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto sX = tX.slice<64, 16>(int(k0), int(t0));
+        mm.run(sX, tB, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    #pragma clang loop unroll(full)
+    for (unsigned short i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) {
+            auto coord = acc.get_multidimensional_index(i);
+            const uint gn = n0 + uint(coord[0]);
+            const uint gt = t0 + uint(coord[1]);
+            if (gt < p.T && gn < p.N) {
+                Y[uint64_t(gt) * p.N + gn] = acc[i];
+            }
+        }
+    }
+#else
+    for (uint idx = tid; idx < 16u * 64u; idx += 128u) {
+        uint lt = idx >> 6u, ln = idx & 63u;
+        uint gt = t0 + lt, gn = n0 + ln;
+        if (gt >= p.T || gn >= p.N) continue;
+        float sum = 0.0f;
+        device const uint16_t* wr = W + uint64_t(gn) * p.K;
+        device const half* xr = X_f16 + uint64_t(gt) * p.K;
+        for (uint k = 0; k < p.K; ++k) {
+            sum = fma(bf16_to_f32_dev(wr[k]), float(xr[k]), sum);
+        }
+        Y[uint64_t(gt) * p.N + gn] = sum;
+    }
+#endif
+}
+
+// ----------------------------------------------------------------------------
+// 8. Fused Q + K + V + Gate Projections (1 Dispatch instead of 4!)
+//    Eliminates 156 GPU barriers/token and runs tiny K/V heads in parallel
+//    with Q & Gate across all Apple Silicon GPU cores while reusing L2 X_f16.
+// ----------------------------------------------------------------------------
+struct Q4KQkvgParams {
+    uint64_t wq_off;
+    uint64_t wk_off;
+    uint64_t wv_off;
+    uint64_t wg_off;
+    uint32_t T;
+    uint32_t K;
+    uint32_t N_q;
+    uint32_t N_kv;
+    uint32_t N_g;
+};
+
+kernel void q4k_gemv_f16_qkvg_f32(
+    device const uchar*     w_base [[buffer(0)]],
+    device const half*      X      [[buffer(1)]],
+    device float*           Q_out  [[buffer(2)]],
+    device float*           K_out  [[buffer(3)]],
+    device float*           V_out  [[buffer(4)]],
+    device float*           G_out  [[buffer(5)]],
+    constant Q4KQkvgParams& p      [[buffer(6)]],
+    uint                    tgid   [[threadgroup_position_in_grid]],
+    uint                    sgid   [[simdgroup_index_in_threadgroup]],
+    uint                    lane   [[thread_index_in_simdgroup]])
+{
+    const uint gcol0 = tgid * 8u + sgid * 2u;
+    const uint total_n = p.N_q + 2u * p.N_kv + p.N_g;
+    if (gcol0 >= total_n) return;
+
+    uint64_t w_off;
+    device float* Y;
+    uint row0, local_N;
+    if (gcol0 < p.N_q) {
+        w_off = p.wq_off; Y = Q_out; row0 = gcol0; local_N = p.N_q;
+    } else if (gcol0 < p.N_q + p.N_kv) {
+        w_off = p.wk_off; Y = K_out; row0 = gcol0 - p.N_q; local_N = p.N_kv;
+    } else if (gcol0 < p.N_q + 2u * p.N_kv) {
+        w_off = p.wv_off; Y = V_out; row0 = gcol0 - (p.N_q + p.N_kv); local_N = p.N_kv;
+    } else {
+        w_off = p.wg_off; Y = G_out; row0 = gcol0 - (p.N_q + 2u * p.N_kv); local_N = p.N_g;
+    }
+
+    const uint row1 = row0 + 1u;
+    const uint n_blocks = p.K / 256u;
+    const uint c        = lane >> 3u;
+    const uint l8       = lane & 7u;
+
+    device const BlockQ4K* blks0 = (device const BlockQ4K*)(w_base + w_off) + uint64_t(row0) * n_blocks;
+    device const BlockQ4K* blks1 = (row1 < local_N)
+        ? ((device const BlockQ4K*)(w_base + w_off) + uint64_t(row1) * n_blocks)
+        : blks0;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    for (uint b = 0; b < n_blocks; ++b) {
+        const uint x_off = b * 256u + c * 64u + l8 * 4u;
+        const float4 x_lo = float4(*(device const half4*)(X + x_off));
+        const float4 x_hi = float4(*(device const half4*)(X + x_off + 32u));
+
+        {
+            device const BlockQ4K& blk = blks0[b];
+            const float d = float(blk.d), dm = float(blk.dmin);
+            float sc0, mn0, sc1, mn1;
+            decode_q4k_scale_pair(blk.scales, c, sc0, mn0, sc1, mn1);
+            const uint32_t q4 = ((device const uint32_t*)(blk.qs + c * 32u))[l8];
+            float4 q_lo = float4(float(q4 & 0x0Fu), float((q4 >> 8u) & 0x0Fu),
+                                 float((q4 >> 16u) & 0x0Fu), float((q4 >> 24u) & 0x0Fu));
+            float4 q_hi = float4(float((q4 >> 4u) & 0x0Fu), float((q4 >> 12u) & 0x0Fu),
+                                 float((q4 >> 20u) & 0x0Fu), float((q4 >> 28u) & 0x0Fu));
+            acc0 += dot(fma(q_lo, float4(d * sc0), float4(-dm * mn0)), x_lo)
+                  + dot(fma(q_hi, float4(d * sc1), float4(-dm * mn1)), x_hi);
+        }
+
+        if (row1 < local_N) {
+            device const BlockQ4K& blk = blks1[b];
+            const float d = float(blk.d), dm = float(blk.dmin);
+            float sc0, mn0, sc1, mn1;
+            decode_q4k_scale_pair(blk.scales, c, sc0, mn0, sc1, mn1);
+            const uint32_t q4 = ((device const uint32_t*)(blk.qs + c * 32u))[l8];
+            float4 q_lo = float4(float(q4 & 0x0Fu), float((q4 >> 8u) & 0x0Fu),
+                                 float((q4 >> 16u) & 0x0Fu), float((q4 >> 24u) & 0x0Fu));
+            float4 q_hi = float4(float((q4 >> 4u) & 0x0Fu), float((q4 >> 12u) & 0x0Fu),
+                                 float((q4 >> 20u) & 0x0Fu), float((q4 >> 28u) & 0x0Fu));
+            acc1 += dot(fma(q_lo, float4(d * sc0), float4(-dm * mn0)), x_lo)
+                  + dot(fma(q_hi, float4(d * sc1), float4(-dm * mn1)), x_hi);
+        }
+    }
+
+    acc0 = simd_sum(acc0);
+    acc1 = simd_sum(acc1);
+    if (lane == 0u) {
+        Y[row0] = acc0;
+        if (row1 < local_N) Y[row1] = acc1;
+    }
+}
+
+template <int TILE_M>
+inline void q4k_gemm_qkvg_core(
+    device const uchar*     w_base,
+    device const half*      X_f16,
+    device float*           Q_out,
+    device float*           K_out,
+    device float*           V_out,
+    device float*           G_out,
+    constant Q4KQkvgParams& p,
+    uint2                   tgid,
+    uint                    tid,
+    threadgroup half*       Bs)
+{
+    const uint gcol0 = tgid.x * 64u;
+    const uint t0 = tgid.y * uint(TILE_M);
+
+    uint64_t w_off;
+    device float* Y;
+    uint n0, local_N;
+    if (gcol0 < p.N_q) {
+        w_off = p.wq_off; Y = Q_out; n0 = gcol0; local_N = p.N_q;
+    } else if (gcol0 < p.N_q + p.N_kv) {
+        w_off = p.wk_off; Y = K_out; n0 = gcol0 - p.N_q; local_N = p.N_kv;
+    } else if (gcol0 < p.N_q + 2u * p.N_kv) {
+        w_off = p.wv_off; Y = V_out; n0 = gcol0 - (p.N_q + p.N_kv); local_N = p.N_kv;
+    } else {
+        w_off = p.wg_off; Y = G_out; n0 = gcol0 - (p.N_q + 2u * p.N_kv); local_N = p.N_g;
+    }
+
+    const uint n_blocks = p.K / 256u;
+    device const BlockQ4K* w_rows = (device const BlockQ4K*)(w_base + w_off);
+
+#if defined(GLINT_HAS_MPP) && GLINT_HAS_MPP
+    constexpr auto desc = matmul2d_descriptor(TILE_M, 64, 64, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> mm;
+    auto acc = mm.template get_destination_cooperative_tensor<
+        tensor<device half, dextents<int, 2>, tensor_inline>,
+        tensor<threadgroup half, dextents<int, 2>, tensor_inline>,
+        float>();
+    #pragma clang loop unroll(full)
+    for (unsigned short i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    }
+
+    const uint T_pad = ((p.T + uint(TILE_M - 1)) / uint(TILE_M)) * uint(TILE_M);
+    auto tX = tensor<device half, dextents<int, 2>, tensor_inline>(
+        const_cast<device half*>(X_f16), dextents<int, 2>(int(p.K), int(T_pad)));
+    auto tB = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(Bs, dextents<int, 2>(64, 64));
+
+    for (uint kb = 0; kb < n_blocks; ++kb) {
+        #pragma clang loop unroll(full)
+        for (uint c = 0; c < 4u; ++c) {
+            const uint k_off = kb * 256u + c * 64u;
+            unpack_bs_64x64_coalesced(w_rows, n0, local_N, n_blocks, kb, c, tid, Bs);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            auto sX = tX.template slice<64, TILE_M>(int(k_off), int(t0));
+            mm.run(sX, tB, acc);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (unsigned short i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) {
+            auto coord = acc.get_multidimensional_index(i);
+            const uint gn = n0 + uint(coord[0]);
+            const uint gt = t0 + uint(coord[1]);
+            if (gt < p.T && gn < local_N) {
+                Y[uint64_t(gt) * local_N + gn] = acc[i];
+            }
+        }
+    }
+#else
+    for (uint idx = tid; idx < uint(TILE_M) * 64u; idx += 128u) {
+        uint lt = idx >> 6u, ln = idx & 63u;
+        uint gt = t0 + lt, gn = n0 + ln;
+        if (gt >= p.T || gn >= local_N) continue;
+        float sum = 0.0f;
+        device const BlockQ4K* r = w_rows + uint64_t(gn) * n_blocks;
+        device const half* xr = X_f16 + uint64_t(gt) * p.K;
+        for (uint kb = 0; kb < n_blocks; ++kb) {
+            const float d = float(r[kb].d), dm = float(r[kb].dmin);
+            for (uint c = 0; c < 4u; ++c) {
+                float s0, m0, s1, m1;
+                decode_q4k_scale_pair(r[kb].scales, c, s0, m0, s1, m1);
+                for (uint l = 0; l < 32u; ++l) {
+                    uchar q = r[kb].qs[c * 32u + l];
+                    sum = fma(d * s0 * float(q & 0x0Fu) - dm * m0, float(xr[kb * 256u + c * 64u + l]), sum);
+                    sum = fma(d * s1 * float(q >> 4u)   - dm * m1, float(xr[kb * 256u + c * 64u + 32u + l]), sum);
+                }
+            }
+        }
+        Y[uint64_t(gt) * local_N + gn] = sum;
+    }
+#endif
+}
+
+kernel void q4k_gemm_b16_qkvg_f32(
+    device const uchar*     w_base [[buffer(0)]],
+    device const half*      X_f16  [[buffer(1)]],
+    device float*           Q_out  [[buffer(2)]],
+    device float*           K_out  [[buffer(3)]],
+    device float*           V_out  [[buffer(4)]],
+    device float*           G_out  [[buffer(5)]],
+    constant Q4KQkvgParams& p      [[buffer(6)]],
+    uint2                   tgid   [[threadgroup_position_in_grid]],
+    uint                    tid    [[thread_index_in_threadgroup]])
+{
+    threadgroup half Bs[64u * 64u];
+    q4k_gemm_qkvg_core<16>(w_base, X_f16, Q_out, K_out, V_out, G_out, p, tgid, tid, Bs);
+}
+
+kernel void q4k_gemm_b64_qkvg_f32(
+    device const uchar*     w_base [[buffer(0)]],
+    device const half*      X_f16  [[buffer(1)]],
+    device float*           Q_out  [[buffer(2)]],
+    device float*           K_out  [[buffer(3)]],
+    device float*           V_out  [[buffer(4)]],
+    device float*           G_out  [[buffer(5)]],
+    constant Q4KQkvgParams& p      [[buffer(6)]],
+    uint2                   tgid   [[threadgroup_position_in_grid]],
+    uint                    tid    [[thread_index_in_threadgroup]])
+{
+    threadgroup half Bs[64u * 64u];
+    q4k_gemm_qkvg_core<64>(w_base, X_f16, Q_out, K_out, V_out, G_out, p, tgid, tid, Bs);
+}
+
+// ----------------------------------------------------------------------------
+// 9. Fused FFN Gate + Up + SwiGLU -> Direct FP16 Output (1 Dispatch instead of 3!)
+//    Reads X_f16 ONCE in L1, keeps gate & up accumulators in registers, applies
+//    SiLU(gate) * up in-register, and writes half directly for ffn_down!
+//    Eliminates 100% of intermediate FFN DRAM traffic (2+ GB/chunk at T=256!).
+// ----------------------------------------------------------------------------
+struct Q4KFfnSwigluParams {
+    uint64_t wg_off;
+    uint64_t wu_off;
+    uint32_t T;
+    uint32_t K;
+    uint32_t N;
+};
+
+kernel void q4k_gemv_f16_swiglu_f16(
+    device const uchar*          w_base  [[buffer(0)]],
+    device const half*           X       [[buffer(1)]],
+    device half*                 Out_f16 [[buffer(2)]],
+    constant Q4KFfnSwigluParams& p       [[buffer(3)]],
+    uint                         tgid    [[threadgroup_position_in_grid]],
+    uint                         sgid    [[simdgroup_index_in_threadgroup]],
+    uint                         lane    [[thread_index_in_simdgroup]])
+{
+    const uint row = tgid * 4u + sgid;
+    if (row >= p.N) return;
+
+    const uint n_blocks = p.K / 256u;
+    const uint c        = lane >> 3u;
+    const uint l8       = lane & 7u;
+
+    device const BlockQ4K* bg = (device const BlockQ4K*)(w_base + p.wg_off) + uint64_t(row) * n_blocks;
+    device const BlockQ4K* bu = (device const BlockQ4K*)(w_base + p.wu_off) + uint64_t(row) * n_blocks;
+
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+
+    for (uint b = 0; b < n_blocks; ++b) {
+        const uint x_off = b * 256u + c * 64u + l8 * 4u;
+        const float4 x_lo = float4(*(device const half4*)(X + x_off));
+        const float4 x_hi = float4(*(device const half4*)(X + x_off + 32u));
+
+        {
+            device const BlockQ4K& blk = bg[b];
+            const float d = float(blk.d), dm = float(blk.dmin);
+            float sc0, mn0, sc1, mn1;
+            decode_q4k_scale_pair(blk.scales, c, sc0, mn0, sc1, mn1);
+            const uint32_t q4 = ((device const uint32_t*)(blk.qs + c * 32u))[l8];
+            float4 q_lo = float4(float(q4 & 0x0Fu), float((q4 >> 8u) & 0x0Fu),
+                                 float((q4 >> 16u) & 0x0Fu), float((q4 >> 24u) & 0x0Fu));
+            float4 q_hi = float4(float((q4 >> 4u) & 0x0Fu), float((q4 >> 12u) & 0x0Fu),
+                                 float((q4 >> 20u) & 0x0Fu), float((q4 >> 28u) & 0x0Fu));
+            acc_g += dot(fma(q_lo, float4(d * sc0), float4(-dm * mn0)), x_lo)
+                   + dot(fma(q_hi, float4(d * sc1), float4(-dm * mn1)), x_hi);
+        }
+        {
+            device const BlockQ4K& blk = bu[b];
+            const float d = float(blk.d), dm = float(blk.dmin);
+            float sc0, mn0, sc1, mn1;
+            decode_q4k_scale_pair(blk.scales, c, sc0, mn0, sc1, mn1);
+            const uint32_t q4 = ((device const uint32_t*)(blk.qs + c * 32u))[l8];
+            float4 q_lo = float4(float(q4 & 0x0Fu), float((q4 >> 8u) & 0x0Fu),
+                                 float((q4 >> 16u) & 0x0Fu), float((q4 >> 24u) & 0x0Fu));
+            float4 q_hi = float4(float((q4 >> 4u) & 0x0Fu), float((q4 >> 12u) & 0x0Fu),
+                                 float((q4 >> 20u) & 0x0Fu), float((q4 >> 28u) & 0x0Fu));
+            acc_u += dot(fma(q_lo, float4(d * sc0), float4(-dm * mn0)), x_lo)
+                   + dot(fma(q_hi, float4(d * sc1), float4(-dm * mn1)), x_hi);
+        }
+    }
+
+    acc_g = simd_sum(acc_g);
+    acc_u = simd_sum(acc_u);
+    if (lane == 0u) {
+        const float silu_g = acc_g / (1.0f + exp(-acc_g));
+        Out_f16[row] = half(silu_g * acc_u);
+    }
+}
+
+template <int TILE_M>
+inline void q4k_gemm_swiglu_core(
+    device const uchar*          w_base,
+    device const half*           X_f16,
+    device half*                 Out_f16,
+    constant Q4KFfnSwigluParams& p,
+    uint2                        tgid,
+    uint                         tid,
+    threadgroup half*            Bs)
+{
+    const uint n0 = tgid.x * 64u;
+    const uint t0 = tgid.y * uint(TILE_M);
+    const uint n_blocks = p.K / 256u;
+    device const BlockQ4K* wg_rows = (device const BlockQ4K*)(w_base + p.wg_off);
+    device const BlockQ4K* wu_rows = (device const BlockQ4K*)(w_base + p.wu_off);
+
+#if defined(GLINT_HAS_MPP) && GLINT_HAS_MPP
+    constexpr auto desc = matmul2d_descriptor(TILE_M, 64, 64, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> mm;
+    auto acc_g = mm.template get_destination_cooperative_tensor<
+        tensor<device half, dextents<int, 2>, tensor_inline>,
+        tensor<threadgroup half, dextents<int, 2>, tensor_inline>,
+        float>();
+    auto acc_u = mm.template get_destination_cooperative_tensor<
+        tensor<device half, dextents<int, 2>, tensor_inline>,
+        tensor<threadgroup half, dextents<int, 2>, tensor_inline>,
+        float>();
+    #pragma clang loop unroll(full)
+    for (unsigned short i = 0; i < acc_g.get_capacity(); ++i) {
+        if (acc_g.is_valid_element(i)) acc_g[i] = 0.0f;
+        if (acc_u.is_valid_element(i)) acc_u[i] = 0.0f;
+    }
+
+    const uint T_pad = ((p.T + uint(TILE_M - 1)) / uint(TILE_M)) * uint(TILE_M);
+    auto tX = tensor<device half, dextents<int, 2>, tensor_inline>(
+        const_cast<device half*>(X_f16), dextents<int, 2>(int(p.K), int(T_pad)));
+    auto tB = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(Bs, dextents<int, 2>(64, 64));
+
+    for (uint kb = 0; kb < n_blocks; ++kb) {
+        #pragma clang loop unroll(full)
+        for (uint c = 0; c < 4u; ++c) {
+            const uint k_off = kb * 256u + c * 64u;
+            auto sX = tX.template slice<64, TILE_M>(int(k_off), int(t0));
+
+            unpack_bs_64x64_coalesced(wg_rows, n0, p.N, n_blocks, kb, c, tid, Bs);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            mm.run(sX, tB, acc_g);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            unpack_bs_64x64_coalesced(wu_rows, n0, p.N, n_blocks, kb, c, tid, Bs);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            mm.run(sX, tB, acc_u);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (unsigned short i = 0; i < acc_g.get_capacity(); ++i) {
+        if (acc_g.is_valid_element(i)) {
+            auto coord = acc_g.get_multidimensional_index(i);
+            const uint gn = n0 + uint(coord[0]);
+            const uint gt = t0 + uint(coord[1]);
+            if (gn < p.N) {
+                if (gt < p.T) {
+                    const float g = acc_g[i];
+                    const float silu_g = g / (1.0f + exp(-g));
+                    Out_f16[uint64_t(gt) * p.N + gn] = half(silu_g * acc_u[i]);
+                } else {
+                    Out_f16[uint64_t(gt) * p.N + gn] = half(0.0h);
+                }
+            }
+        }
+    }
+#else
+    for (uint idx = tid; idx < uint(TILE_M) * 64u; idx += 128u) {
+        uint lt = idx >> 6u, ln = idx & 63u;
+        uint gt = t0 + lt, gn = n0 + ln;
+        if (gn >= p.N) continue;
+        if (gt >= p.T) { Out_f16[uint64_t(gt) * p.N + gn] = half(0.0h); continue; }
+        float sg = 0.0f, su = 0.0f;
+        device const BlockQ4K* rg = wg_rows + uint64_t(gn) * n_blocks;
+        device const BlockQ4K* ru = wu_rows + uint64_t(gn) * n_blocks;
+        device const half* xr = X_f16 + uint64_t(gt) * p.K;
+        for (uint kb = 0; kb < n_blocks; ++kb) {
+            const float dg = float(rg[kb].d), dmg = float(rg[kb].dmin);
+            const float du = float(ru[kb].d), dmu = float(ru[kb].dmin);
+            for (uint c = 0; c < 4u; ++c) {
+                float s0, m0, s1, m1;
+                decode_q4k_scale_pair(rg[kb].scales, c, s0, m0, s1, m1);
+                float u0, um0, u1, um1;
+                decode_q4k_scale_pair(ru[kb].scales, c, u0, um0, u1, um1);
+                for (uint l = 0; l < 32u; ++l) {
+                    uchar qg = rg[kb].qs[c * 32u + l];
+                    uchar qu = ru[kb].qs[c * 32u + l];
+                    float xv0 = float(xr[kb * 256u + c * 64u + l]);
+                    float xv1 = float(xr[kb * 256u + c * 64u + 32u + l]);
+                    sg = fma(dg * s0 * float(qg & 0x0Fu) - dmg * m0, xv0, sg);
+                    sg = fma(dg * s1 * float(qg >> 4u)   - dmg * m1, xv1, sg);
+                    su = fma(du * u0 * float(qu & 0x0Fu) - dmu * um0, xv0, su);
+                    su = fma(du * u1 * float(qu >> 4u)   - dmu * um1, xv1, su);
+                }
+            }
+        }
+        Out_f16[uint64_t(gt) * p.N + gn] = half((sg / (1.0f + exp(-sg))) * su);
+    }
+#endif
+}
+
+kernel void q4k_gemm_b16_swiglu_f16(
+    device const uchar*          w_base  [[buffer(0)]],
+    device const half*           X_f16   [[buffer(1)]],
+    device half*                 Out_f16 [[buffer(2)]],
+    constant Q4KFfnSwigluParams& p       [[buffer(3)]],
+    uint2                        tgid    [[threadgroup_position_in_grid]],
+    uint                         tid     [[thread_index_in_threadgroup]])
+{
+    threadgroup half Bs[64u * 64u];
+    q4k_gemm_swiglu_core<16>(w_base, X_f16, Out_f16, p, tgid, tid, Bs);
+}
+
+kernel void q4k_gemm_b64_swiglu_f16(
+    device const uchar*          w_base  [[buffer(0)]],
+    device const half*           X_f16   [[buffer(1)]],
+    device half*                 Out_f16 [[buffer(2)]],
+    constant Q4KFfnSwigluParams& p       [[buffer(3)]],
+    uint2                        tgid    [[threadgroup_position_in_grid]],
+    uint                         tid     [[thread_index_in_threadgroup]])
+{
+    threadgroup half Bs[64u * 64u];
+    q4k_gemm_swiglu_core<64>(w_base, X_f16, Out_f16, p, tgid, tid, Bs);
 }

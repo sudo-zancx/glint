@@ -31,6 +31,22 @@ std::vector<int32_t> dflash2_walk_lattice(const DFlash2Lattice& lattice,
                                           int32_t anchor_token,
                                           bool use_viterbi = true);
 
+// Probabilistic path walk over the DFlash-2 lattice for temperature > 0.
+// Outputs selected draft tokens [anchor, d_1, ..., d_{B-1}] and per-step draft probabilities q[p][j].
+std::vector<int32_t> dflash2_sample_lattice(const DFlash2Lattice& lattice,
+                                            int32_t anchor_token,
+                                            float temperature,
+                                            uint64_t rng_seed,
+                                            std::vector<std::vector<std::pair<int32_t, float>>>& out_draft_probs);
+
+// Sample a single token from logits [V] (greedy if temperature <= 0, else top-k + top-p).
+int32_t sample_token_logits(const float* logits,
+                            uint32_t vocab_size,
+                            float temperature,
+                            uint32_t top_k,
+                            float top_p,
+                            uint64_t rng_seed);
+
 // Exact lossless speculative verification (greedy or probabilistic rejection sampling).
 // Given target logits [B, V] for [anchor, d_1, ..., d_{B-1}], verifies all B-1 draft tokens
 // in one shot and returns the guaranteed-exact accepted prefix + next token.
@@ -38,7 +54,10 @@ SpeculativeVerifyResult dflash2_verify_block(const std::vector<int32_t>& draft_t
                                              const float* target_logits, // [B, vocab_size]
                                              uint32_t vocab_size,
                                              float temperature = 0.0f,
-                                             uint64_t rng_seed = 0);
+                                             uint64_t rng_seed = 0,
+                                             uint32_t top_k = 64,
+                                             float top_p = 0.95f,
+                                             const std::vector<std::vector<std::pair<int32_t, float>>>* draft_probs = nullptr);
 
 // CPU reference implementation of DFlash-2 dynamic grouped conv1d (for kernel parity tests).
 void dflash2_dynamic_conv1d_cpu(const float* hidden,     // [T, H]

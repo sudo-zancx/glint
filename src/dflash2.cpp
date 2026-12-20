@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <random>
+#include <utility>
 
 namespace glint {
 
@@ -93,31 +95,222 @@ static int32_t argmax_row(const float* logits, uint32_t V) {
     return static_cast<int32_t>(best);
 }
 
-SpeculativeVerifyResult dflash2_verify_block(const std::vector<int32_t>& draft_tokens,
-                                             const float* target_logits,
-                                             uint32_t vocab_size,
-                                             float temperature,
-                                             uint64_t /*rng_seed*/) {
+static std::vector<std::pair<int32_t, float>> build_filtered_target_dist(
+    const float* logits, uint32_t V, float temperature, uint32_t top_k, float top_p) {
+    const uint32_t k = (top_k > 0 && top_k < V) ? top_k : std::min<uint32_t>(V, 128u);
+    std::vector<std::pair<float, int32_t>> top;
+    top.reserve(k + 1);
+    float min_top = -std::numeric_limits<float>::infinity();
+    for (uint32_t i = 0; i < V; ++i) {
+        float v = logits[i];
+        if (top.size() < k) {
+            top.emplace_back(v, static_cast<int32_t>(i));
+            if (top.size() == k) {
+                std::nth_element(top.begin(), top.begin(), top.end());
+                min_top = top[0].first;
+            }
+        } else if (v > min_top) {
+            auto it = std::min_element(top.begin(), top.end());
+            *it = {v, static_cast<int32_t>(i)};
+            min_top = std::min_element(top.begin(), top.end())->first;
+        }
+    }
+    std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) {
+        return a.first > b.first;
+    });
+
+    const float inv_t = 1.0f / std::max(temperature, 1e-4f);
+    const float max_l = top[0].first;
+    double sum = 0.0;
+    std::vector<std::pair<int32_t, float>> probs;
+    probs.reserve(top.size());
+    for (const auto& kv : top) {
+        float p = std::exp((kv.first - max_l) * inv_t);
+        probs.emplace_back(kv.second, p);
+        sum += p;
+    }
+    if (sum <= 0.0) return {{top[0].second, 1.0f}};
+    for (auto& kv : probs) kv.second = static_cast<float>(kv.second / sum);
+
+    if (top_p > 0.0f && top_p < 1.0f && probs.size() > 1) {
+        double cum = 0.0;
+        size_t keep = 0;
+        for (size_t i = 0; i < probs.size(); ++i) {
+            cum += probs[i].second;
+            keep = i + 1;
+            if (cum >= top_p) break;
+        }
+        probs.resize(keep);
+        double renorm = 0.0;
+        for (const auto& kv : probs) renorm += kv.second;
+        if (renorm > 0.0) {
+            for (auto& kv : probs) kv.second = static_cast<float>(kv.second / renorm);
+        }
+    }
+    return probs;
+}
+
+int32_t sample_token_logits(const float* logits,
+                            uint32_t vocab_size,
+                            float temperature,
+                            uint32_t top_k,
+                            float top_p,
+                            uint64_t rng_seed) {
+    if (vocab_size == 0 || logits == nullptr) return 0;
+    if (temperature <= 0.0f || top_k == 1u) {
+        return argmax_row(logits, vocab_size);
+    }
+    auto probs = build_filtered_target_dist(logits, vocab_size, temperature, top_k, top_p);
+    std::mt19937_64 rng(rng_seed);
+    double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+    for (const auto& kv : probs) {
+        u -= kv.second;
+        if (u <= 0.0) return kv.first;
+    }
+    return probs.back().first;
+}
+
+std::vector<int32_t> dflash2_sample_lattice(
+    const DFlash2Lattice& lattice,
+    int32_t anchor_token,
+    float temperature,
+    uint64_t rng_seed,
+    std::vector<std::vector<std::pair<int32_t, float>>>& out_draft_probs) {
+    const uint32_t B = lattice.block_size;
+    const uint32_t K = lattice.top_k;
+    out_draft_probs.clear();
+    std::vector<int32_t> out;
+    out.reserve(B);
+    out.push_back(anchor_token);
+    if (B <= 1 || K == 0) return out;
+
+    std::mt19937_64 rng(rng_seed ^ 0x85ebca6bULL);
+    const float inv_t = 1.0f / std::max(temperature, 1e-4f);
+    uint32_t prev_idx = 0;
+
+    for (uint32_t p = 1; p < B; ++p) {
+        const float* row = lattice.scores.data() + ((p * K + prev_idx) * K);
+        float max_s = row[0];
+        for (uint32_t j = 1; j < K; ++j) max_s = std::max(max_s, row[j]);
+
+        double sum = 0.0;
+        std::vector<std::pair<int32_t, float>> q(K);
+        for (uint32_t j = 0; j < K; ++j) {
+            float e = std::exp((row[j] - max_s) * inv_t);
+            q[j] = {lattice.candidates[p * K + j], e};
+            sum += e;
+        }
+        for (uint32_t j = 0; j < K; ++j) {
+            q[j].second = static_cast<float>(q[j].second / std::max(sum, 1e-12));
+        }
+
+        double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+        uint32_t chosen = K - 1;
+        for (uint32_t j = 0; j < K; ++j) {
+            u -= q[j].second;
+            if (u <= 0.0) { chosen = j; break; }
+        }
+        out_draft_probs.push_back(std::move(q));
+        out.push_back(lattice.candidates[p * K + chosen]);
+        prev_idx = chosen;
+    }
+    return out;
+}
+
+SpeculativeVerifyResult dflash2_verify_block(
+    const std::vector<int32_t>& draft_tokens,
+    const float* target_logits,
+    uint32_t vocab_size,
+    float temperature,
+    uint64_t rng_seed,
+    uint32_t top_k,
+    float top_p,
+    const std::vector<std::vector<std::pair<int32_t, float>>>* draft_probs) {
     SpeculativeVerifyResult res;
     if (draft_tokens.empty() || target_logits == nullptr || vocab_size == 0) return res;
 
     const uint32_t B = static_cast<uint32_t>(draft_tokens.size());
     res.drafted_count = (B > 0) ? (B - 1) : 0;
 
-    // Exact greedy lossless verification (exact target argmax at every position)
-    (void)temperature;
+    if (temperature <= 0.0f || top_k == 1u) {
+        // Exact greedy lossless verification
+        for (uint32_t p = 0; p + 1 < B; ++p) {
+            const int32_t target_next = argmax_row(target_logits + static_cast<size_t>(p) * vocab_size, vocab_size);
+            res.accepted_tokens.push_back(target_next);
+            if (target_next == draft_tokens[p + 1]) {
+                res.accepted_count++;
+            } else {
+                return res;
+            }
+        }
+        const int32_t bonus = argmax_row(target_logits + static_cast<size_t>(B - 1) * vocab_size, vocab_size);
+        res.accepted_tokens.push_back(bonus);
+        return res;
+    }
+
+    // Exact probabilistic lossless speculative rejection sampling
+    std::mt19937_64 rng(rng_seed);
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+
     for (uint32_t p = 0; p + 1 < B; ++p) {
-        const int32_t target_next = argmax_row(target_logits + static_cast<size_t>(p) * vocab_size, vocab_size);
-        res.accepted_tokens.push_back(target_next);
-        if (target_next == draft_tokens[p + 1]) {
+        const float* row = target_logits + static_cast<size_t>(p) * vocab_size;
+        auto p_dist = build_filtered_target_dist(row, vocab_size, temperature, top_k, top_p);
+        const int32_t d_tok = draft_tokens[p + 1];
+
+        float p_d = 0.0f;
+        for (const auto& kv : p_dist) {
+            if (kv.first == d_tok) { p_d = kv.second; break; }
+        }
+
+        float q_d = 1.0f;
+        if (draft_probs && p < draft_probs->size()) {
+            q_d = 0.0f;
+            for (const auto& kv : (*draft_probs)[p]) {
+                if (kv.first == d_tok) { q_d = kv.second; break; }
+            }
+        }
+
+        double accept_prob = (q_d > 0.0f) ? std::min(1.0, double(p_d) / double(q_d)) : 0.0;
+        if (p_d > 0.0f && u01(rng) < accept_prob) {
+            res.accepted_tokens.push_back(d_tok);
             res.accepted_count++;
         } else {
-            return res; // First mismatch: target_next is the exact correction token
+            // Sample exact residual distribution norm(max(0, p - q))
+            std::vector<std::pair<int32_t, float>> resid;
+            resid.reserve(p_dist.size());
+            double sum = 0.0;
+            for (const auto& kv : p_dist) {
+                float q_x = 0.0f;
+                if (draft_probs && p < draft_probs->size()) {
+                    for (const auto& qv : (*draft_probs)[p]) {
+                        if (qv.first == kv.first) { q_x = qv.second; break; }
+                    }
+                } else if (kv.first == d_tok) {
+                    q_x = 1.0f;
+                }
+                float diff = std::max(0.0f, kv.second - q_x);
+                if (diff > 0.0f) {
+                    resid.emplace_back(kv.first, diff);
+                    sum += diff;
+                }
+            }
+            int32_t corr = p_dist[0].first;
+            if (sum > 0.0) {
+                double u = u01(rng) * sum;
+                for (const auto& kv : resid) {
+                    u -= kv.second;
+                    if (u <= 0.0) { corr = kv.first; break; }
+                }
+            }
+            res.accepted_tokens.push_back(corr);
+            return res;
         }
     }
 
-    // All B-1 draft tokens accepted: collect bonus token from position B-1!
-    const int32_t bonus = argmax_row(target_logits + static_cast<size_t>(B - 1) * vocab_size, vocab_size);
+    // All B-1 drafted tokens accepted: sample bonus token from position B-1
+    const int32_t bonus = sample_token_logits(
+        target_logits + static_cast<size_t>(B - 1) * vocab_size,
+        vocab_size, temperature, top_k, top_p, rng());
     res.accepted_tokens.push_back(bonus);
     return res;
 }

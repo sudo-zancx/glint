@@ -6,7 +6,7 @@
 
 namespace glint {
 
-KvCacheLayout KvCacheLayout::build(const GlimmerConfig& cfg, uint32_t max_ctx) {
+KvCacheLayout KvCacheLayout::build(const GlimmerConfig& cfg, uint32_t max_ctx, uint32_t swa_pad) {
     KvCacheLayout layout;
     layout.max_ctx        = max_ctx;
     layout.sliding_window = cfg.sliding_window;
@@ -19,7 +19,7 @@ KvCacheLayout KvCacheLayout::build(const GlimmerConfig& cfg, uint32_t max_ctx) {
 
     for (uint32_t i = 0; i < cfg.n_layers; ++i) {
         const bool is_swa = (i < cfg.is_swa_layer.size()) ? cfg.is_swa_layer[i] : ((i % 4) != 3);
-        const uint32_t cap = is_swa ? std::min(max_ctx, cfg.sliding_window) : max_ctx;
+        const uint32_t cap = is_swa ? std::min(max_ctx, cfg.sliding_window + swa_pad) : max_ctx;
         const size_t half_bytes = static_cast<size_t>(cap) * bytes_per_tok;
 
         // 256-byte align each tensor slice for optimal Apple Silicon Metal cache lines

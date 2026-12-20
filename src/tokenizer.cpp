@@ -97,18 +97,51 @@ std::vector<int32_t> Tokenizer::encode(const std::string& text, bool add_bos) co
     if (add_bos) out.push_back(bos_id_);
     if (text.empty()) return out;
 
-    // Encode byte-level BPE while preserving <|...|> control tokens atomically
-    auto encode_chunk = [&](const std::string& chunk) {
-        if (chunk.empty()) return;
+    // Pre-tokenize text into GPT-2 / Llama-4 / Inkling2 style short segments so
+    // BPE never merges across word boundaries and 40k+ prompts encode in milliseconds.
+    auto is_ascii_letter = [](unsigned char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+    };
+    auto is_ascii_digit = [](unsigned char c) {
+        return (c >= '0' && c <= '9');
+    };
+    auto is_letter_byte = [&](unsigned char c) {
+        return is_ascii_letter(c) || c >= 0x80; // UTF-8 multibyte letters/symbols
+    };
+    auto is_space_only = [](unsigned char c) {
+        return c == ' ' || c == '\t';
+    };
+    auto is_newline = [](unsigned char c) {
+        return c == '\n' || c == '\r';
+    };
+
+    auto encode_word = [&](const std::string& word) {
+        if (word.empty()) return;
+        // Fast path: check if entire mapped word is directly in vocab
         std::vector<std::string> syms;
-        syms.reserve(chunk.size());
-        for (unsigned char c : chunk) syms.push_back(byte_to_gpt2_utf8(c));
+        syms.reserve(word.size());
+        std::string whole;
+        whole.reserve(word.size() * 2);
+        for (unsigned char c : word) {
+            const std::string& g = byte_to_gpt2_utf8(c);
+            syms.push_back(g);
+            whole += g;
+        }
+        auto whole_it = piece_to_id_.find(whole);
+        if (whole_it != piece_to_id_.end()) {
+            out.push_back(whole_it->second);
+            return;
+        }
 
         while (syms.size() >= 2) {
             int32_t best_rank = std::numeric_limits<int32_t>::max();
             size_t  best_pos  = syms.size();
             for (size_t i = 0; i + 1 < syms.size(); ++i) {
-                std::string pair = syms[i] + " " + syms[i + 1];
+                std::string pair;
+                pair.reserve(syms[i].size() + 1 + syms[i + 1].size());
+                pair += syms[i];
+                pair.push_back(' ');
+                pair += syms[i + 1];
                 auto it = merge_ranks_.find(pair);
                 if (it != merge_ranks_.end() && it->second < best_rank) {
                     best_rank = it->second;
@@ -123,6 +156,104 @@ std::vector<int32_t> Tokenizer::encode(const std::string& text, bool add_bos) co
         for (const auto& s : syms) {
             auto it = piece_to_id_.find(s);
             if (it != piece_to_id_.end()) out.push_back(it->second);
+        }
+    };
+
+    auto encode_chunk = [&](const std::string& chunk) {
+        const size_t n = chunk.size();
+        size_t i = 0;
+        while (i < n) {
+            unsigned char c = static_cast<unsigned char>(chunk[i]);
+
+            // English contractions ('s, 't, 're, 've, 'm, 'll, 'd)
+            if (c == '\'' && i + 1 < n) {
+                unsigned char c1 = static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(chunk[i + 1])));
+                if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
+                    encode_word(chunk.substr(i, 2));
+                    i += 2;
+                    continue;
+                }
+                if (i + 2 < n) {
+                    unsigned char c2 = static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(chunk[i + 2])));
+                    if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
+                        encode_word(chunk.substr(i, 3));
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+
+            // Newline runs (optionally preceded by spaces)
+            if (is_newline(c)) {
+                size_t j = i + 1;
+                while (j < n && is_newline(static_cast<unsigned char>(chunk[j]))) ++j;
+                encode_word(chunk.substr(i, j - i));
+                i = j;
+                continue;
+            }
+
+            // Single leading space attached to following letters or punctuation
+            if (c == ' ' && i + 1 < n) {
+                unsigned char nx = static_cast<unsigned char>(chunk[i + 1]);
+                if (is_letter_byte(nx)) {
+                    size_t j = i + 2;
+                    while (j < n && is_letter_byte(static_cast<unsigned char>(chunk[j]))) ++j;
+                    encode_word(chunk.substr(i, j - i));
+                    i = j;
+                    continue;
+                }
+                if (!is_space_only(nx) && !is_newline(nx) && !is_ascii_digit(nx)) {
+                    size_t j = i + 2;
+                    while (j < n) {
+                        unsigned char ch = static_cast<unsigned char>(chunk[j]);
+                        if (is_letter_byte(ch) || is_ascii_digit(ch) || is_space_only(ch) || is_newline(ch)) break;
+                        ++j;
+                    }
+                    encode_word(chunk.substr(i, j - i));
+                    i = j;
+                    continue;
+                }
+            }
+
+            // Letter word
+            if (is_letter_byte(c)) {
+                size_t j = i + 1;
+                while (j < n && is_letter_byte(static_cast<unsigned char>(chunk[j]))) ++j;
+                encode_word(chunk.substr(i, j - i));
+                i = j;
+                continue;
+            }
+
+            // Digits (up to 3 digits per BPE chunk, matching Llama-3/4/Inkling2)
+            if (is_ascii_digit(c)) {
+                size_t j = i + 1;
+                while (j < n && (j - i) < 3 && is_ascii_digit(static_cast<unsigned char>(chunk[j]))) ++j;
+                encode_word(chunk.substr(i, j - i));
+                i = j;
+                continue;
+            }
+
+            // Whitespace run (leave final space for next word if followed by non-space)
+            if (is_space_only(c)) {
+                size_t j = i + 1;
+                while (j < n && is_space_only(static_cast<unsigned char>(chunk[j]))) ++j;
+                if (j > i + 1 && j < n && !is_newline(static_cast<unsigned char>(chunk[j])) && chunk[j - 1] == ' ') {
+                    --j;
+                }
+                encode_word(chunk.substr(i, j - i));
+                i = j;
+                continue;
+            }
+
+            // Punctuation run
+            size_t j = i + 1;
+            while (j < n) {
+                unsigned char ch = static_cast<unsigned char>(chunk[j]);
+                if (is_letter_byte(ch) || is_ascii_digit(ch) || is_space_only(ch) || is_newline(ch)) break;
+                ++j;
+            }
+            encode_word(chunk.substr(i, j - i));
+            i = j;
         }
     };
 
@@ -178,21 +309,264 @@ std::string Tokenizer::decode(const std::vector<int32_t>& ids) const {
     return out;
 }
 
+namespace {
+
+std::string esc_template_text(const std::string& in) {
+    std::string s = in;
+    auto replace_all = [&](const std::string& from, const std::string& to) {
+        size_t pos = 0;
+        while ((pos = s.find(from, pos)) != std::string::npos) {
+            s.replace(pos, from.size(), to);
+            pos += to.size();
+        }
+    };
+    replace_all("<|", "< |");
+    replace_all("<image>", "< image>");
+    replace_all("<video>", "< video>");
+    return s;
+}
+
+std::string esc_header_text(const std::string& in) {
+    std::string s = esc_template_text(in);
+    for (char& c : s) {
+        if (c == '\r' || c == '\n') c = ' ';
+    }
+    return s;
+}
+
+std::string esc_attr_text(const std::string& in) {
+    std::string s = esc_header_text(in);
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (char c : s) {
+        switch (c) {
+            case '&':  out += "&amp;";  break;
+            case '"':  out += "&quot;"; break;
+            case '\'': out += "&#39;";  break;
+            case '<':  out += "&lt;";   break;
+            case '>':  out += "&gt;";   break;
+            default:   out.push_back(c); break;
+        }
+    }
+    return out;
+}
+
+std::string json_quote_str(const std::string& in) {
+    std::string out = "\"";
+    for (unsigned char c : in) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n";  break;
+            case '\r': out += "\\r";  break;
+            case '\t': out += "\\t";  break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+// Parse flat or nested JSON object string {"k": v, ...} into ATEM <atem:parameter> blocks
+std::string render_atem_call(const ToolCall& tc) {
+    std::ostringstream oss;
+    oss << "<atem:function_calls>\n<atem:invoke name=\"" << esc_attr_text(tc.name) << "\">\n";
+    const std::string& js = tc.arguments_json;
+    size_t i = 0, n = js.size();
+    auto skip_ws = [&]() { while (i < n && (js[i] == ' ' || js[i] == '\t' || js[i] == '\n' || js[i] == '\r')) ++i; };
+    auto parse_str = [&](std::string& out) -> bool {
+        skip_ws();
+        if (i >= n || js[i] != '"') return false;
+        ++i;
+        out.clear();
+        while (i < n && js[i] != '"') {
+            if (js[i] == '\\' && i + 1 < n) {
+                ++i;
+                switch (js[i]) {
+                    case 'n': out.push_back('\n'); break;
+                    case 'r': out.push_back('\r'); break;
+                    case 't': out.push_back('\t'); break;
+                    case '"': out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    default: out.push_back(js[i]); break;
+                }
+            } else {
+                out.push_back(js[i]);
+            }
+            ++i;
+        }
+        if (i < n && js[i] == '"') ++i;
+        return true;
+    };
+
+    skip_ws();
+    if (i < n && js[i] == '{') {
+        ++i;
+        while (i < n) {
+            skip_ws();
+            if (i >= n || js[i] == '}') break;
+            std::string key;
+            if (!parse_str(key)) break;
+            skip_ws();
+            if (i < n && js[i] == ':') ++i;
+            skip_ws();
+            std::string val;
+            if (i < n && js[i] == '"') {
+                parse_str(val);
+            } else {
+                size_t start = i;
+                int depth = 0;
+                bool in_s = false;
+                while (i < n) {
+                    char c = js[i];
+                    if (in_s) {
+                        if (c == '\\' && i + 1 < n) { i += 2; continue; }
+                        if (c == '"') in_s = false;
+                    } else {
+                        if (c == '"') in_s = true;
+                        else if (c == '{' || c == '[') ++depth;
+                        else if (c == '}' || c == ']') {
+                            if (depth == 0) break;
+                            --depth;
+                        } else if (c == ',' && depth == 0) {
+                            break;
+                        }
+                    }
+                    ++i;
+                }
+                val = js.substr(start, i - start);
+                while (!val.empty() && (val.back() == ' ' || val.back() == '\n' || val.back() == '\r' || val.back() == '\t')) {
+                    val.pop_back();
+                }
+            }
+            oss << "<atem:parameter name=\"" << esc_attr_text(key) << "\">"
+                << esc_template_text(val) << "</atem:parameter>\n";
+            skip_ws();
+            if (i < n && js[i] == ',') ++i;
+        }
+    }
+    oss << "</atem:invoke>\n</atem:function_calls>";
+    return oss.str();
+}
+
+} // namespace
+
 std::string Tokenizer::format_chat(const std::vector<ChatMessage>& messages,
                                    bool add_generation_prompt,
-                                   const std::string& reasoning_effort) const {
+                                   const std::string& reasoning_effort,
+                                   const std::vector<ToolDef>& tools) const {
+    int strength = 32;
+    if (reasoning_effort == "low" || reasoning_effort == "off" || reasoning_effort == "none") strength = 8;
+    else if (reasoning_effort == "medium") strength = 32;
+    else if (reasoning_effort == "high") strength = 256;
+    else if (reasoning_effort == "xhigh") strength = 512;
+
+    std::string sys_instructions;
+    size_t start_idx = 0;
+    if (!messages.empty() && (messages[0].role == "system" || messages[0].role == "developer")) {
+        sys_instructions = esc_template_text(messages[0].content);
+        start_idx = 1;
+    }
+
+    std::ostringstream sys;
+    sys << "You are an open source large language model trained by Meta Superintelligence Labs\n\n"
+        << "Knowledge cutoff: 2026-02-28.";
+    if (!sys_instructions.empty()) {
+        sys << "\n\n" << sys_instructions;
+    }
+
+    if (!tools.empty()) {
+        sys << "\n\nIn this environment you have access to a set of tools you can use to answer the user's question.\n\n"
+            << "You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n"
+            << "<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n"
+            << "<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n"
+            << "</atem:invoke>\n</atem:function_calls>\n\n"
+            << "String and scalar parameters should be specified as is, while lists and objects should use JSON format. "
+            << "Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n"
+            << "Here are the functions available in JSONSchema format:\n"
+            << "// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas";
+        for (const auto& t : tools) {
+            std::string params = t.parameters_json.empty()
+                ? "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}"
+                : t.parameters_json;
+            sys << "\n{\"name\": " << esc_template_text(json_quote_str(t.name))
+                << ", \"description\": " << esc_template_text(json_quote_str(t.description))
+                << ", \"parameters\": " << esc_template_text(params) << "}";
+        }
+        sys << "\n\nTool Use Constraints:\n"
+            << "You can only invoke one tool call in a single message. To invoke multiple tools in parallel, "
+            << "emit them across separate messages in the same assistant turn, one per message.";
+    }
+
+    sys << "\n\nReasoning strength: " << strength << ".\n\n"
+        << "Use the appropriate recipient for each message:\n\n"
+        << "- \"self\": private reasoning and tool planning.\n"
+        << "- \"commentary\": user-visible intermediate updates while the assistant will continue working, "
+        << "including messages sent to the user before or between tool calls.\n";
+    if (!tools.empty()) {
+        sys << "- \"tool\" or \"[tool name]\": the name of the tool to call.\n";
+    }
+    sys << "- \"user\": messages that end the assistant turn, such as a completed response or clarification "
+        << "question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n"
+        << "# Valid recipients: \"self\", \"commentary\"";
+    if (!tools.empty()) {
+        sys << ", \"[func_name] (e.g., " << esc_header_text(tools[0].name) << ")\"";
+    }
+    sys << ", \"user\".";
+
     std::ostringstream oss;
-    oss << "<|start|>system<|message|>Reasoning: " << reasoning_effort << "<|eot|>";
-    for (const auto& m : messages) {
-        if (m.role == "system") {
-            oss << "<|start|>system<|message|>" << m.content << "<|eot|>";
+    oss << "<|start|>system<|message|>" << sys.str() << "<|eot|>";
+
+    for (size_t idx = start_idx; idx < messages.size(); ++idx) {
+        const auto& m = messages[idx];
+        const bool same_next = (idx + 1 < messages.size() && messages[idx + 1].role == m.role);
+        const char* end_tok = same_next ? "<|eom|>" : "<|eot|>";
+
+        if (m.role == "system" || m.role == "developer") {
+            oss << "<|start|>" << m.role << "<|message|>" << esc_template_text(m.content) << "<|eot|>";
         } else if (m.role == "user") {
-            oss << "<|start|>user<|message|>" << m.content << "<|eot|>";
+            oss << "<|start|>user<|message|>" << esc_template_text(m.content) << "<|eot|>";
+        } else if (m.role == "tool") {
+            std::string tname = m.name;
+            if (tname.empty() && !m.tool_call_id.empty()) {
+                for (const auto& prev : messages) {
+                    for (const auto& tc : prev.tool_calls) {
+                        if (tc.id == m.tool_call_id) { tname = tc.name; break; }
+                    }
+                    if (!tname.empty()) break;
+                }
+            }
+            if (tname.empty()) tname = "tool";
+            oss << "<|start|>tool " << esc_header_text(tname)
+                << "<|message|><tool_output name=\"" << esc_attr_text(tname) << "\">\n"
+                << esc_template_text(m.content) << "\n</tool_output><|eot|>";
         } else if (m.role == "assistant") {
             if (!m.reasoning_content.empty()) {
-                oss << "<|start|>assistant to=self<|message|>" << m.reasoning_content << "<|eom|>";
+                oss << "<|start|>assistant to=self<|message|>"
+                    << esc_template_text(m.reasoning_content) << "<|eom|>";
             }
-            oss << "<|start|>assistant to=user<|message|>" << m.content << "<|eot|>";
+            std::string body = esc_template_text(m.content);
+            if (!m.tool_calls.empty()) {
+                if (!body.empty()) {
+                    oss << "<|start|>assistant to=commentary<|message|>" << body << "<|eom|>";
+                }
+                for (size_t j = 0; j < m.tool_calls.size(); ++j) {
+                    const auto& tc = m.tool_calls[j];
+                    oss << "<|start|>assistant to=" << esc_header_text(tc.name) << "<|message|>"
+                        << render_atem_call(tc)
+                        << ((j + 1 == m.tool_calls.size()) ? end_tok : "<|eom|>");
+                }
+            } else if (!body.empty() || m.reasoning_content.empty()) {
+                oss << "<|start|>assistant to=user<|message|>" << body << "<|eot|>";
+            }
         }
     }
     if (add_generation_prompt) {

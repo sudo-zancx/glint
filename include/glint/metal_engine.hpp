@@ -31,7 +31,13 @@ struct GenerateParams {
     float    top_p            = 0.95f;
     uint32_t top_k            = 64;
     bool     use_speculative  = true;
+    bool     ignore_eos       = false;
     uint64_t seed             = 42;
+};
+
+struct TokenLogprob {
+    int32_t id = 0;
+    float   logprob = 0.0f;
 };
 
 struct GenerateStats {
@@ -74,6 +80,8 @@ struct KernelBenchReport {
     float  max_abs_err_conv      = 0.0f;
     float  max_abs_err_attn      = 0.0f;
     float  max_abs_err_lora      = 0.0f;
+    float  max_abs_err_bf16      = 0.0f;
+    float  max_abs_err_swiglu    = 0.0f;
 };
 
 // Native Apple Silicon Metal 4 inference runtime for Muse Glimmer 1.5 + DFlash-2.
@@ -101,6 +109,27 @@ public:
                   GenerateStats& out_stats,
                   std::string* err = nullptr);
 
+    // Evaluates prompt_tokens and returns top-K logprobs for the next token (for parity tests).
+    bool eval_prompt_top_logprobs(const std::vector<int32_t>& prompt_tokens,
+                                  uint32_t k,
+                                  std::vector<TokenLogprob>& out_top,
+                                  std::string* err = nullptr);
+
+    // Resets active KV cache state (and optionally saves/loads named NVMe session slots).
+    void reset_kv_cache();
+    bool save_session_slot(const std::string& slot_key, std::string* err = nullptr);
+    bool load_session_slot(const std::string& slot_key, std::string* err = nullptr);
+
+    // Live telemetry metrics for /metrics endpoint
+    double   kv_cache_mib() const { return double(kv_layout_.total_bytes) / (1024.0 * 1024.0); }
+    uint32_t max_ctx() const { return kv_layout_.max_ctx; }
+    uint64_t total_prompt_tokens() const { return total_prompt_tokens_; }
+    uint64_t total_cached_tokens() const { return total_cached_tokens_; }
+    uint64_t total_generated_tokens() const { return total_generated_tokens_; }
+    double   avg_prefill_tps() const { return total_prefill_ms_ > 0.0 ? double(total_prompt_tokens_ - total_cached_tokens_) * 1000.0 / total_prefill_ms_ : 0.0; }
+    double   avg_decode_tps()  const { return total_decode_ms_  > 0.0 ? double(total_generated_tokens_) * 1000.0 / total_decode_ms_ : 0.0; }
+    double   spec_accept_rate() const { return total_spec_drafted_ > 0 ? double(total_spec_accepted_) / double(total_spec_drafted_) : 0.0; }
+
     const MetalDeviceInfo& device_info() const { return dev_info_; }
     const GlimmerConfig&   config() const { return cfg_; }
     const DFlash2Config&   draft_config() const { return draft_cfg_; }
@@ -127,6 +156,14 @@ private:
     bool            has_draft_ = false;
     bool            has_lora_  = false;
     bool            loaded_    = false;
+
+    uint64_t        total_prompt_tokens_    = 0;
+    uint64_t        total_cached_tokens_    = 0;
+    uint64_t        total_generated_tokens_ = 0;
+    double          total_prefill_ms_       = 0.0;
+    double          total_decode_ms_        = 0.0;
+    uint64_t        total_spec_drafted_     = 0;
+    uint64_t        total_spec_accepted_    = 0;
 };
 
 } // namespace glint
