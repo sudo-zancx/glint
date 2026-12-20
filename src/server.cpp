@@ -298,12 +298,16 @@ std::string unescape_xml_attr(const std::string& in) {
     return s;
 }
 
+// Map of tool_name -> (param_name -> JSONSchema "type", e.g. "string", "number", "boolean", "array", "object")
+using ToolParamTypes = std::unordered_map<std::string, std::unordered_map<std::string, std::string>>;
+
 // Parse <atem:function_calls><atem:invoke name="..."><atem:parameter name="k">v</atem:parameter>...</atem:invoke></atem:function_calls>
 // Also gracefully handles <parameter name="...">, single-quoted attributes, or raw JSON object bodies.
 bool parse_atem_tool_call(const std::string& body,
                           const std::string& fallback_name,
                           const std::string& call_id,
-                          ToolCall& out) {
+                          ToolCall& out,
+                          const ToolParamTypes* param_types = nullptr) {
     out.id = call_id;
     out.name = fallback_name;
 
@@ -354,22 +358,35 @@ bool parse_atem_tool_call(const std::string& body,
         first = false;
         args << "\"" << json_escape(key) << "\":";
 
-        // Preserve valid JSON scalars/arrays/objects (true/false/null/numbers/[...]/ {...}), quote plain strings
+        // Respect declared JSONSchema type: if the tool expects a "string" (e.g. grep.pattern,
+        // write.content, edit.oldString), NEVER coerce "{...}" or "[...]" or digits into raw JSON!
+        std::string declared_type;
+        if (param_types) {
+            auto tit = param_types->find(out.name);
+            if (tit != param_types->end()) {
+                auto pit = tit->second.find(key);
+                if (pit != tit->second.end()) declared_type = pit->second;
+            }
+        }
+
+        // Preserve valid JSON scalars/arrays/objects when not declared as string
         std::string trimmed = val;
         while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\n' || trimmed.front() == '\r' || trimmed.front() == '\t')) trimmed.erase(trimmed.begin());
         while (!trimmed.empty() && (trimmed.back() == ' ' || trimmed.back() == '\n' || trimmed.back() == '\r' || trimmed.back() == '\t')) trimmed.pop_back();
 
         bool raw_json = false;
-        if (trimmed == "true" || trimmed == "false" || trimmed == "null") {
-            raw_json = true;
-        } else if (!trimmed.empty() && (trimmed.front() == '{' || trimmed.front() == '[')) {
-            JsonVal test_v;
-            JsonParser jp(trimmed);
-            if (jp.parse(test_v)) raw_json = true;
-        } else if (!trimmed.empty() && (trimmed.front() == '-' || (trimmed.front() >= '0' && trimmed.front() <= '9'))) {
-            char* endp = nullptr;
-            (void)std::strtod(trimmed.c_str(), &endp);
-            if (endp == trimmed.c_str() + trimmed.size()) raw_json = true;
+        if (declared_type != "string") {
+            if (trimmed == "true" || trimmed == "false" || trimmed == "null") {
+                raw_json = true;
+            } else if (!trimmed.empty() && (trimmed.front() == '{' || trimmed.front() == '[')) {
+                JsonVal test_v;
+                JsonParser jp(trimmed);
+                if (jp.parse(test_v)) raw_json = true;
+            } else if (!trimmed.empty() && (trimmed.front() == '-' || (trimmed.front() >= '0' && trimmed.front() <= '9'))) {
+                char* endp = nullptr;
+                (void)std::strtod(trimmed.c_str(), &endp);
+                if (endp == trimmed.c_str() + trimmed.size()) raw_json = true;
+            }
         }
 
         if (raw_json) args << trimmed;
@@ -418,6 +435,7 @@ struct GlimmerStreamParser {
     std::function<void(const std::string&)> on_reasoning;
     std::function<void(const std::string&)> on_content;
     std::function<void(int idx, const ToolCall&)> on_tool_call;
+    const ToolParamTypes* param_types = nullptr;
 
     void flush_tool_segment() {
         if (recipient.empty() || recipient == "self" || recipient == "user" || recipient == "commentary") return;
@@ -425,7 +443,7 @@ struct GlimmerStreamParser {
             tool_buf.find("<atem:invoke") != std::string::npos || !tool_buf.empty()) {
             ToolCall tc;
             std::string cid = "call_glint_" + std::to_string(tool_index);
-            if (parse_atem_tool_call(tool_buf, recipient, cid, tc)) {
+            if (parse_atem_tool_call(tool_buf, recipient, cid, tc, param_types)) {
                 int idx = tool_index++;
                 tool_calls.push_back(tc);
                 if (on_tool_call) on_tool_call(idx, tc);
@@ -810,7 +828,7 @@ void HttpServer::handle_client(int client_fd) {
         const char* eco_str = (engine_.eco_mode() == EcoMode::Auto) ? "auto"
                             : (engine_.eco_mode() == EcoMode::On ? "on" : "off");
         std::ostringstream js;
-        js << "{\"status\":\"ok\",\"engine\":\"glint\",\"version\":\"0.4.6\",\"device\":\""
+        js << "{\"status\":\"ok\",\"engine\":\"glint\",\"version\":\"0.4.7\",\"device\":\""
            << json_escape(engine_.device_info().name)
            << "\",\"metal4_mpp\":" << (engine_.device_info().metal4_mpp_active ? "true" : "false")
            << ",\"resident\":" << (engine_.is_resident() ? "true" : "false")
@@ -898,7 +916,7 @@ void HttpServer::handle_client(int client_fd) {
         } else {
             std::ostringstream js;
             js << std::fixed << std::setprecision(2)
-               << "{\"engine\":\"glint\",\"version\":\"0.4.6\",\"device\":\""
+               << "{\"engine\":\"glint\",\"version\":\"0.4.7\",\"device\":\""
                << json_escape(engine_.device_info().name)
                << "\",\"metal4_mpp\":" << (engine_.device_info().metal4_mpp_active ? "true" : "false")
                << ",\"resident\":" << (engine_.is_resident() ? "true" : "false")
@@ -953,10 +971,10 @@ void HttpServer::handle_client(int client_fd) {
 
         const bool stream = req.get("stream") ? req.get("stream")->as_bool(false) : false;
         GenerateParams gp;
-        if (const JsonVal* mt = req.get("max_completion_tokens")) gp.max_tokens = static_cast<uint32_t>(std::max(1.0, mt->as_num(2048)));
-        else if (const JsonVal* mt2 = req.get("max_tokens")) gp.max_tokens = static_cast<uint32_t>(std::max(1.0, mt2->as_num(2048)));
-        else if (const JsonVal* np = req.get("n_predict")) gp.max_tokens = static_cast<uint32_t>(std::max(1.0, np->as_num(2048)));
-        else gp.max_tokens = 2048;
+        if (const JsonVal* mt = req.get("max_completion_tokens")) gp.max_tokens = static_cast<uint32_t>(std::max(1.0, mt->as_num(8192)));
+        else if (const JsonVal* mt2 = req.get("max_tokens")) gp.max_tokens = static_cast<uint32_t>(std::max(1.0, mt2->as_num(8192)));
+        else if (const JsonVal* np = req.get("n_predict")) gp.max_tokens = static_cast<uint32_t>(std::max(1.0, np->as_num(8192)));
+        else gp.max_tokens = 8192;
 
         if (const JsonVal* t = req.get("temperature"); t && t->is_num()) gp.temperature = static_cast<float>(std::max(0.0, t->as_num(0.35)));
         else gp.temperature = 0.35f;
@@ -979,6 +997,7 @@ void HttpServer::handle_client(int client_fd) {
         }
 
         std::string prompt_text;
+        ToolParamTypes tool_param_types;
         if (is_chat) {
             std::vector<ChatMessage> msgs;
             if (const JsonVal* ma = req.get("messages"); ma && ma->is_arr()) {
@@ -1016,7 +1035,19 @@ void HttpServer::handle_client(int client_fd) {
                     ToolDef td;
                     if (const JsonVal* nm = fn->get("name"); nm && nm->is_str()) td.name = nm->as_str();
                     if (const JsonVal* ds = fn->get("description"); ds && ds->is_str()) td.description = ds->as_str();
-                    if (const JsonVal* pr = fn->get("parameters"); pr && pr->is_obj()) td.parameters_json = json_dump(*pr);
+                    if (const JsonVal* pr = fn->get("parameters"); pr && pr->is_obj()) {
+                        td.parameters_json = json_dump(*pr);
+                        if (const JsonVal* props = pr->get("properties"); props && props->is_obj() && !td.name.empty()) {
+                            auto& pmap = tool_param_types[td.name];
+                            for (const auto& kv : props->as_obj()) {
+                                if (kv.second.is_obj()) {
+                                    if (const JsonVal* pt = kv.second.get("type"); pt && pt->is_str()) {
+                                        pmap[kv.first] = pt->as_str();
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if (!td.name.empty()) tools.push_back(std::move(td));
                 }
             }
@@ -1102,6 +1133,7 @@ void HttpServer::handle_client(int client_fd) {
             };
 
             GlimmerStreamParser parser;
+            parser.param_types = &tool_param_types;
             parser.on_reasoning = [&](const std::string& r) {
                 if (alive && !r.empty()) alive = emit_sse_tracked("{\"reasoning_content\":\"" + json_escape(r) + "\"}");
             };
@@ -1167,6 +1199,7 @@ void HttpServer::handle_client(int client_fd) {
         GenerateStats stats;
         std::string err;
         GlimmerStreamParser parser;
+        parser.param_types = &tool_param_types;
         std::string raw_out;
 
         bool ok = engine_.generate(prompt_toks, gp, [&](int32_t /*tok*/, const std::string& piece) {
