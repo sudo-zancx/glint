@@ -1,9 +1,14 @@
 #include <metal_stdlib>
 using namespace metal;
 
+#if defined(GLINT_HAS_MPP) && GLINT_HAS_MPP
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+#endif
+
 // ============================================================================
-// glint :: Fused QK-Norm + RoPE (NORM & NEOX) + Zero-Barrier 4-Way SIMD
-//          Split-K FlashAttention-2 (16:1 GQA, SWA-2048 or Global) +
+// glint :: Fused QK-Norm + RoPE (NORM & NEOX) + Apple Metal 4 MPP GQA-16
+//          FlashAttention-2 + Zero-Barrier 4-Way SIMD Split-K FA2 +
 //          Sigmoid Attention Output Gate (Muse Glimmer 1.5 & DFlash-2)
 // ============================================================================
 
@@ -17,7 +22,7 @@ struct AttnParams {
     uint32_t n_head;       // 32 (or 0 for K/V-only DFlash-2 injection)
     uint32_t n_head_kv;    // 2 (target) or 8 (DFlash-2)
     uint32_t head_dim;     // 128
-    uint32_t kv_cap;       // ring buffer capacity for SWA, max_ctx for Global
+    uint32_t kv_cap;       // ring buffer capacity for SWA (power-of-2: 4096), max_ctx for Global
     uint32_t swa_window;   // 2048 if SWA, 0 if Global
     uint32_t is_causal;    // 1 for target Muse Glimmer, 0 for DFlash-2 bidirectional block
     uint32_t rope_type;    // 0 = NORM (consecutive pairs, Muse Glimmer), 1 = NEOX (split-half, DFlash-2)
@@ -26,6 +31,11 @@ struct AttnParams {
     float    rms_eps;      // 1e-5
     float    kq_scale;     // 1 / sqrt(128)
 };
+
+inline uint swa_slot(uint pos, uint swa_window, uint kv_cap) {
+    if (swa_window == 0u) return pos;
+    return ((kv_cap & (kv_cap - 1u)) == 0u) ? (pos & (kv_cap - 1u)) : (pos % kv_cap);
+}
 
 // ----------------------------------------------------------------------------
 // 1. Fused QK-RMSNorm + RoPE (NORM or NEOX) + FP16 KV Cache Ring Write
@@ -107,7 +117,7 @@ kernel void qk_norm_rope_write_kv_f32(
         buf[tid] = v * inv_rms * kw[tid];
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const uint slot = (p.swa_window > 0u) ? (pos % p.kv_cap) : pos;
+        const uint slot = swa_slot(pos, p.swa_window, p.kv_cap);
         const uint64_t kv_stride = uint64_t(p.n_head_kv) * p.head_dim;
         device half* k_dst = (device half*)(kv_base + p.k_cache_off) + uint64_t(slot) * kv_stride + kvh * p.head_dim;
         device half* v_dst = (device half*)(kv_base + p.v_cache_off) + uint64_t(slot) * kv_stride + kvh * p.head_dim;
@@ -185,7 +195,7 @@ inline void flash_attn_core_128(
     float4 o_sg = float4(0.0f);
 
     for (uint k_pos = kv_start + sgid; k_pos < kv_end; k_pos += 4u) {
-        const uint slot = (p.swa_window > 0u) ? (k_pos % p.kv_cap) : k_pos;
+        const uint slot = swa_slot(k_pos, p.swa_window, p.kv_cap);
         const uint64_t off = uint64_t(slot) * kv_stride + kvh * 128u + lane * 4u;
 
         const float4 k4 = float4(*(device const half4*)(K_cache + off));
@@ -310,7 +320,7 @@ kernel void flash_attn_splitk_part_f32(
     float4 o_sg = float4(0.0f);
 
     for (uint k_pos = sp_beg + sgid; k_pos < sp_end; k_pos += 4u) {
-        const uint slot = (p.swa_window > 0u) ? (k_pos % p.kv_cap) : k_pos;
+        const uint slot = swa_slot(k_pos, p.swa_window, p.kv_cap);
         const uint64_t off = uint64_t(slot) * kv_stride + kvh * 128u + lane * 4u;
 
         const float4 k4 = float4(*(device const half4*)(K_cache + off));
@@ -402,3 +412,389 @@ kernel void flash_attn_splitk_reduce_f16(
     }
     *(device half4*)(Out + q_off + lane * 4u) = half4(res);
 }
+
+// ----------------------------------------------------------------------------
+// 4. Apple Metal 4 MPP GQA-16 FlashAttention-2 (head_dim = 128, 16 Q : 1 KV)
+//    Processes ALL 16 GQA query heads of token `t` together against shared
+//    32-token K/V tiles in 15.25 KiB SRAM using M5 Neural Accelerators:
+//      - 16x reduction in KV DRAM traffic vs per-head FlashAttention-2!
+//      - S[16x32] = Q[16x128] @ K[32x128]^T on MPP matmul2d
+//      - O[16x128] += P[16x32] @ V[32x128] on MPP matmul2d
+//    Dispatch: grid = (n_head_kv, T, 1), threadgroup = (128, 1, 1)
+// ----------------------------------------------------------------------------
+#if defined(GLINT_HAS_MPP) && GLINT_HAS_MPP
+
+kernel void flash_attn_gqa16_mpp_f16(
+    device const float*  Q         [[buffer(0)]],
+    device const uchar*  kv_base   [[buffer(1)]],
+    device const float*  Gate      [[buffer(2)]],
+    device half*         Out       [[buffer(3)]],
+    constant AttnParams& p         [[buffer(4)]],
+    constant uint32_t&   has_gate  [[buffer(5)]],
+    uint2                tgid      [[threadgroup_position_in_grid]],
+    uint                 sgid      [[simdgroup_index_in_threadgroup]],
+    uint                 lane      [[thread_index_in_simdgroup]])
+{
+    const uint kvh = tgid.x;
+    const uint t   = tgid.y;
+    if (kvh >= p.n_head_kv || t >= p.T) return;
+
+    const uint q_pos    = p.pos0 + t;
+    const uint kv_end   = p.is_causal ? (q_pos + 1u) : (p.pos0 + p.T);
+    const uint kv_start = (p.swa_window > 0u && kv_end > p.swa_window) ? (kv_end - p.swa_window) : 0u;
+
+    threadgroup half  Qs[16u * 128u];  // 4 KiB
+    threadgroup half  KVs[32u * 128u]; // 8 KiB (reused for K then V)
+    threadgroup float Ss[16u * 32u];   // 2 KiB
+    threadgroup half  Ps[16u * 32u];   // 1 KiB
+    threadgroup float tg_alpha[16];
+    threadgroup float tg_inv_l[16];
+
+    const uint64_t q_base = uint64_t(t) * (p.n_head * 128u) + uint64_t(kvh * 16u) * 128u;
+
+    // 1. Load all 16 GQA query heads (pre-scaled by kq_scale) into 4 KiB SRAM
+    #pragma clang loop unroll(full)
+    for (uint r = sgid; r < 16u; r += 4u) {
+        const float4 q4 = *(device const float4*)(Q + q_base + uint64_t(r) * 128u + lane * 4u) * p.kq_scale;
+        *(threadgroup half4*)(Qs + r * 128u + lane * 4u) = half4(q4);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr auto desc_qk = matmul2d_descriptor(16, 32, 64, false, true, false,
+                                                 matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc_pv = matmul2d_descriptor(16, 64, 32, false, false, false,
+                                                 matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_qk, execution_simdgroups<4>> mm_qk;
+    matmul2d<desc_pv, execution_simdgroups<4>> mm_pv;
+
+    auto tQ  = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(Qs,  dextents<int, 2>(128, 16));
+    auto tKV = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(KVs, dextents<int, 2>(128, 32));
+    auto tP  = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(Ps,  dextents<int, 2>(32, 16));
+
+    auto sQ0 = tQ.slice<64, 16>(0, 0);
+    auto sQ1 = tQ.slice<64, 16>(64, 0);
+    auto sK0 = tKV.slice<64, 32>(0, 0);
+    auto sK1 = tKV.slice<64, 32>(64, 0);
+
+    auto acc_o0 = mm_pv.template get_destination_cooperative_tensor<
+        tensor<threadgroup half, dextents<int, 2>, tensor_inline>,
+        decltype(sK0), float>();
+    auto acc_o1 = mm_pv.template get_destination_cooperative_tensor<
+        tensor<threadgroup half, dextents<int, 2>, tensor_inline>,
+        decltype(sK1), float>();
+
+    #pragma clang loop unroll(full)
+    for (unsigned short i = 0; i < acc_o0.get_capacity(); ++i) {
+        if (acc_o0.is_valid_element(i)) acc_o0[i] = 0.0f;
+        if (acc_o1.is_valid_element(i)) acc_o1[i] = 0.0f;
+    }
+
+    float m_row[4] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
+    float l_row[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+    const uint64_t kv_stride = uint64_t(p.n_head_kv) * 128u;
+    device const half* K_cache = (device const half*)(kv_base + p.k_cache_off);
+    device const half* V_cache = (device const half*)(kv_base + p.v_cache_off);
+
+    for (uint k0 = kv_start; k0 < kv_end; k0 += 32u) {
+        // 2a. Load K tile [32 x 128] into KVs
+        #pragma clang loop unroll(full)
+        for (uint r = sgid; r < 32u; r += 4u) {
+            const uint k_pos = k0 + r;
+            half4 k4 = half4(0.0h);
+            if (k_pos < kv_end) {
+                const uint slot = swa_slot(k_pos, p.swa_window, p.kv_cap);
+                k4 = *(device const half4*)(K_cache + uint64_t(slot) * kv_stride + kvh * 128u + lane * 4u);
+            }
+            *(threadgroup half4*)(KVs + r * 128u + lane * 4u) = k4;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 2b. S[16 x 32] = Q[16 x 128] @ K[32 x 128]^T on M5 Neural Accelerators
+        auto acc_s = mm_qk.template get_destination_cooperative_tensor<
+            decltype(sQ0), decltype(sK0), float>();
+        #pragma clang loop unroll(full)
+        for (unsigned short i = 0; i < acc_s.get_capacity(); ++i) {
+            if (acc_s.is_valid_element(i)) acc_s[i] = 0.0f;
+        }
+        mm_qk.run(sQ0, sK0, acc_s);
+        mm_qk.run(sQ1, sK1, acc_s);
+
+        #pragma clang loop unroll(full)
+        for (unsigned short i = 0; i < acc_s.get_capacity(); ++i) {
+            if (acc_s.is_valid_element(i)) {
+                auto coord = acc_s.get_multidimensional_index(i);
+                Ss[uint(coord[1]) * 32u + uint(coord[0])] = acc_s[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 2c. Load V tile [32 x 128] into KVs (reusing dead K SRAM!)
+        #pragma clang loop unroll(full)
+        for (uint r = sgid; r < 32u; r += 4u) {
+            const uint k_pos = k0 + r;
+            half4 v4 = half4(0.0h);
+            if (k_pos < kv_end) {
+                const uint slot = swa_slot(k_pos, p.swa_window, p.kv_cap);
+                v4 = *(device const half4*)(V_cache + uint64_t(slot) * kv_stride + kvh * 128u + lane * 4u);
+            }
+            *(threadgroup half4*)(KVs + r * 128u + lane * 4u) = v4;
+        }
+
+        // 2d. Online softmax across all 16 GQA rows (4 rows/simdgroup, 1 lane/key!)
+        const bool valid_k = (k0 + lane) < kv_end;
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 4u; ++r) {
+            const uint m = sgid * 4u + r;
+            const float sc = valid_k ? Ss[m * 32u + lane] : -INFINITY;
+            const float rmax = simd_max(sc);
+            const float m_new = max(m_row[r], rmax);
+            const float alpha = (l_row[r] > 0.0f) ? exp(m_row[r] - m_new) : 0.0f;
+            const float pv = valid_k ? exp(sc - m_new) : 0.0f;
+            const float rsum = simd_sum(pv);
+            l_row[r] = fma(l_row[r], alpha, rsum);
+            m_row[r] = m_new;
+            Ps[m * 32u + lane] = half(pv);
+            if (lane == 0u) tg_alpha[m] = alpha;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 2e. Rescale running O accumulators in registers + MPP P[16x32] @ V[32x128]
+        if (k0 > kv_start) {
+            #pragma clang loop unroll(full)
+            for (unsigned short i = 0; i < acc_o0.get_capacity(); ++i) {
+                if (acc_o0.is_valid_element(i)) {
+                    const float a = tg_alpha[uint(acc_o0.get_multidimensional_index(i)[1])];
+                    acc_o0[i] *= a;
+                    acc_o1[i] *= a;
+                }
+            }
+        }
+        mm_pv.run(tP, sK0, acc_o0);
+        mm_pv.run(tP, sK1, acc_o1);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // 3. Final normalization + fused sigmoid output gate -> FP16
+    if (lane == 0u) {
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 4u; ++r) {
+            const uint m = sgid * 4u + r;
+            tg_inv_l[m] = (l_row[r] > 0.0f) ? (1.0f / l_row[r]) : 0.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    #pragma clang loop unroll(full)
+    for (unsigned short i = 0; i < acc_o0.get_capacity(); ++i) {
+        if (acc_o0.is_valid_element(i)) {
+            auto coord = acc_o0.get_multidimensional_index(i);
+            const uint d0 = uint(coord[0]);
+            const uint m  = uint(coord[1]);
+            const uint64_t idx0 = q_base + uint64_t(m) * 128u + d0;
+            const uint64_t idx1 = idx0 + 64u;
+            float v0 = acc_o0[i] * tg_inv_l[m];
+            float v1 = acc_o1[i] * tg_inv_l[m];
+            if (has_gate != 0u) {
+                const float g0 = Gate[idx0];
+                const float g1 = Gate[idx1];
+                v0 *= 1.0f / (1.0f + exp(-g0));
+                v1 *= 1.0f / (1.0f + exp(-g1));
+            }
+            Out[idx0] = half(v0);
+            Out[idx1] = half(v1);
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 5. Split-K Apple Metal 4 MPP GQA-16 FlashAttention-2 (Long Global Decode)
+//    Stage 1: grid = (n_head_kv, T, num_splits), threadgroup = (128, 1, 1)
+//    Stage 2: existing flash_attn_splitk_reduce_f16 merges partitions!
+//    16x less KV DRAM bandwidth at 19k-131k context for T=1..16!
+// ----------------------------------------------------------------------------
+kernel void flash_attn_gqa16_mpp_splitk_part_f32(
+    device const float*  Q         [[buffer(0)]],
+    device const uchar*  kv_base   [[buffer(1)]],
+    device float*        Part_O    [[buffer(2)]], // [T, n_head, num_splits, 128]
+    device float*        Part_ML   [[buffer(3)]], // [T, n_head, num_splits, 2]
+    constant AttnParams& p         [[buffer(4)]],
+    uint3                tgid      [[threadgroup_position_in_grid]],
+    uint                 sgid      [[simdgroup_index_in_threadgroup]],
+    uint                 lane      [[thread_index_in_simdgroup]])
+{
+    const uint kvh = tgid.x;
+    const uint t   = tgid.y;
+    const uint sp  = tgid.z;
+    if (kvh >= p.n_head_kv || t >= p.T || sp >= p.num_splits) return;
+
+    const uint q_pos    = p.pos0 + t;
+    const uint kv_end   = p.is_causal ? (q_pos + 1u) : (p.pos0 + p.T);
+    const uint kv_start = (p.swa_window > 0u && kv_end > p.swa_window) ? (kv_end - p.swa_window) : 0u;
+    const uint kv_total = (kv_end > kv_start) ? (kv_end - kv_start) : 0u;
+
+    const uint chunk  = (kv_total + p.num_splits - 1u) / p.num_splits;
+    const uint sp_beg = kv_start + sp * chunk;
+    const uint sp_end = min(kv_end, sp_beg + chunk);
+
+    if (sp_beg >= sp_end) {
+        if (lane == 0u) {
+            #pragma clang loop unroll(full)
+            for (uint r = 0u; r < 4u; ++r) {
+                const uint h = kvh * 16u + sgid * 4u + r;
+                const uint64_t idx = (uint64_t(t) * p.n_head + h) * p.num_splits + sp;
+                Part_ML[idx * 2u + 0u] = -INFINITY;
+                Part_ML[idx * 2u + 1u] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    threadgroup half  Qs[16u * 128u];
+    threadgroup half  KVs[32u * 128u];
+    threadgroup float Ss[16u * 32u];
+    threadgroup half  Ps[16u * 32u];
+    threadgroup float tg_alpha[16];
+
+    const uint64_t q_base = uint64_t(t) * (p.n_head * 128u) + uint64_t(kvh * 16u) * 128u;
+    #pragma clang loop unroll(full)
+    for (uint r = sgid; r < 16u; r += 4u) {
+        const float4 q4 = *(device const float4*)(Q + q_base + uint64_t(r) * 128u + lane * 4u) * p.kq_scale;
+        *(threadgroup half4*)(Qs + r * 128u + lane * 4u) = half4(q4);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr auto desc_qk = matmul2d_descriptor(16, 32, 64, false, true, false,
+                                                 matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc_pv = matmul2d_descriptor(16, 64, 32, false, false, false,
+                                                 matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_qk, execution_simdgroups<4>> mm_qk;
+    matmul2d<desc_pv, execution_simdgroups<4>> mm_pv;
+
+    auto tQ  = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(Qs,  dextents<int, 2>(128, 16));
+    auto tKV = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(KVs, dextents<int, 2>(128, 32));
+    auto tP  = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(Ps,  dextents<int, 2>(32, 16));
+
+    auto sQ0 = tQ.slice<64, 16>(0, 0);
+    auto sQ1 = tQ.slice<64, 16>(64, 0);
+    auto sK0 = tKV.slice<64, 32>(0, 0);
+    auto sK1 = tKV.slice<64, 32>(64, 0);
+
+    auto acc_o0 = mm_pv.template get_destination_cooperative_tensor<
+        tensor<threadgroup half, dextents<int, 2>, tensor_inline>,
+        decltype(sK0), float>();
+    auto acc_o1 = mm_pv.template get_destination_cooperative_tensor<
+        tensor<threadgroup half, dextents<int, 2>, tensor_inline>,
+        decltype(sK1), float>();
+
+    #pragma clang loop unroll(full)
+    for (unsigned short i = 0; i < acc_o0.get_capacity(); ++i) {
+        if (acc_o0.is_valid_element(i)) acc_o0[i] = 0.0f;
+        if (acc_o1.is_valid_element(i)) acc_o1[i] = 0.0f;
+    }
+
+    float m_row[4] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
+    float l_row[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+    const uint64_t kv_stride = uint64_t(p.n_head_kv) * 128u;
+    device const half* K_cache = (device const half*)(kv_base + p.k_cache_off);
+    device const half* V_cache = (device const half*)(kv_base + p.v_cache_off);
+
+    for (uint k0 = sp_beg; k0 < sp_end; k0 += 32u) {
+        #pragma clang loop unroll(full)
+        for (uint r = sgid; r < 32u; r += 4u) {
+            const uint k_pos = k0 + r;
+            half4 k4 = half4(0.0h);
+            if (k_pos < sp_end) {
+                const uint slot = swa_slot(k_pos, p.swa_window, p.kv_cap);
+                k4 = *(device const half4*)(K_cache + uint64_t(slot) * kv_stride + kvh * 128u + lane * 4u);
+            }
+            *(threadgroup half4*)(KVs + r * 128u + lane * 4u) = k4;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto acc_s = mm_qk.template get_destination_cooperative_tensor<
+            decltype(sQ0), decltype(sK0), float>();
+        #pragma clang loop unroll(full)
+        for (unsigned short i = 0; i < acc_s.get_capacity(); ++i) {
+            if (acc_s.is_valid_element(i)) acc_s[i] = 0.0f;
+        }
+        mm_qk.run(sQ0, sK0, acc_s);
+        mm_qk.run(sQ1, sK1, acc_s);
+
+        #pragma clang loop unroll(full)
+        for (unsigned short i = 0; i < acc_s.get_capacity(); ++i) {
+            if (acc_s.is_valid_element(i)) {
+                auto coord = acc_s.get_multidimensional_index(i);
+                Ss[uint(coord[1]) * 32u + uint(coord[0])] = acc_s[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (uint r = sgid; r < 32u; r += 4u) {
+            const uint k_pos = k0 + r;
+            half4 v4 = half4(0.0h);
+            if (k_pos < sp_end) {
+                const uint slot = swa_slot(k_pos, p.swa_window, p.kv_cap);
+                v4 = *(device const half4*)(V_cache + uint64_t(slot) * kv_stride + kvh * 128u + lane * 4u);
+            }
+            *(threadgroup half4*)(KVs + r * 128u + lane * 4u) = v4;
+        }
+
+        const bool valid_k = (k0 + lane) < sp_end;
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 4u; ++r) {
+            const uint m = sgid * 4u + r;
+            const float sc = valid_k ? Ss[m * 32u + lane] : -INFINITY;
+            const float rmax = simd_max(sc);
+            const float m_new = max(m_row[r], rmax);
+            const float alpha = (l_row[r] > 0.0f) ? exp(m_row[r] - m_new) : 0.0f;
+            const float pv = valid_k ? exp(sc - m_new) : 0.0f;
+            const float rsum = simd_sum(pv);
+            l_row[r] = fma(l_row[r], alpha, rsum);
+            m_row[r] = m_new;
+            Ps[m * 32u + lane] = half(pv);
+            if (lane == 0u) tg_alpha[m] = alpha;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (k0 > sp_beg) {
+            #pragma clang loop unroll(full)
+            for (unsigned short i = 0; i < acc_o0.get_capacity(); ++i) {
+                if (acc_o0.is_valid_element(i)) {
+                    const float a = tg_alpha[uint(acc_o0.get_multidimensional_index(i)[1])];
+                    acc_o0[i] *= a;
+                    acc_o1[i] *= a;
+                }
+            }
+        }
+        mm_pv.run(tP, sK0, acc_o0);
+        mm_pv.run(tP, sK1, acc_o1);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Store unnormalized partial O and (m, l) for flash_attn_splitk_reduce_f16
+    #pragma clang loop unroll(full)
+    for (unsigned short i = 0; i < acc_o0.get_capacity(); ++i) {
+        if (acc_o0.is_valid_element(i)) {
+            auto coord = acc_o0.get_multidimensional_index(i);
+            const uint d0 = uint(coord[0]);
+            const uint h  = kvh * 16u + uint(coord[1]);
+            const uint64_t idx = (uint64_t(t) * p.n_head + h) * p.num_splits + sp;
+            Part_O[idx * 128u + d0]       = acc_o0[i];
+            Part_O[idx * 128u + d0 + 64u] = acc_o1[i];
+        }
+    }
+    if (lane == 0u) {
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < 4u; ++r) {
+            const uint h = kvh * 16u + sgid * 4u + r;
+            const uint64_t idx = (uint64_t(t) * p.n_head + h) * p.num_splits + sp;
+            Part_ML[idx * 2u + 0u] = m_row[r];
+            Part_ML[idx * 2u + 1u] = l_row[r];
+        }
+    }
+}
+
+#endif // GLINT_HAS_MPP

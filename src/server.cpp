@@ -690,12 +690,34 @@ bool HttpServer::run(std::string* err) {
         return false;
     }
 
+    last_req_s_.store(unix_now_s());
     std::cout << "[glint] Listening on http://" << cfg_.host << ":" << cfg_.port
               << " (aliases=" << cfg_.model_alias
               << ", metal4_mpp=" << (engine_.device_info().metal4_mpp_active ? "on" : "fallback")
               << ", dflash2=" << (engine_.has_draft() ? "block16" : "off")
               << ", kv_mib=" << std::fixed << std::setprecision(1) << engine_.kv_cache_mib()
+              << ", idle_unload_s=" << cfg_.idle_unload_sec
               << ")\n" << std::flush;
+
+    std::thread idle_watchdog;
+    if (cfg_.idle_unload_sec > 0u) {
+        idle_watchdog = std::thread([this]() {
+            while (!stop_.load()) {
+                std::this_thread::sleep_for(std::chrono::seconds(5));
+                if (stop_.load()) break;
+                if (engine_.is_resident() && inflight_.load() == 0) {
+                    const int64_t idle_s = unix_now_s() - last_req_s_.load();
+                    if (idle_s >= static_cast<int64_t>(cfg_.idle_unload_sec)) {
+                        if (engine_.release_idle_memory()) {
+                            std::cout << "[glint] Idle for " << idle_s
+                                      << "s: saved KV slot to NVMe and released GPU/weight pages (<15 MiB RSS)\n"
+                                      << std::flush;
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     while (!stop_.load()) {
         int cfd = ::accept(listen_fd_, nullptr, nullptr);
@@ -706,6 +728,7 @@ bool HttpServer::run(std::string* err) {
 #endif
         std::thread(&HttpServer::handle_client, this, cfd).detach();
     }
+    if (idle_watchdog.joinable()) idle_watchdog.join();
     return true;
 #endif
 }
@@ -726,12 +749,22 @@ void HttpServer::handle_client(int client_fd) {
 
     if (method == "GET" && path == "/health") {
         std::ostringstream js;
-        js << "{\"status\":\"ok\",\"engine\":\"glint\",\"version\":\"0.2.0\",\"device\":\""
+        js << "{\"status\":\"ok\",\"engine\":\"glint\",\"version\":\"0.3.0\",\"device\":\""
            << json_escape(engine_.device_info().name)
            << "\",\"metal4_mpp\":" << (engine_.device_info().metal4_mpp_active ? "true" : "false")
+           << ",\"resident\":" << (engine_.is_resident() ? "true" : "false")
            << ",\"dflash2_block_size\":" << (engine_.has_draft() ? engine_.draft_config().block_size : 0)
            << ",\"max_ctx\":" << engine_.max_ctx() << "}";
         send_json(client_fd, 200, js.str());
+        ::close(client_fd);
+        return;
+    }
+
+    if (method == "POST" && path == "/unload") {
+        const bool ok = (inflight_.load() == 0) && engine_.release_idle_memory();
+        send_json(client_fd, ok ? 200 : 409,
+                  ok ? "{\"status\":\"unloaded\",\"resident\":false}"
+                     : "{\"status\":\"busy\",\"resident\":true}");
         ::close(client_fd);
         return;
     }
@@ -772,9 +805,10 @@ void HttpServer::handle_client(int client_fd) {
         } else {
             std::ostringstream js;
             js << std::fixed << std::setprecision(2)
-               << "{\"engine\":\"glint\",\"version\":\"0.2.0\",\"device\":\""
+               << "{\"engine\":\"glint\",\"version\":\"0.3.0\",\"device\":\""
                << json_escape(engine_.device_info().name)
                << "\",\"metal4_mpp\":" << (engine_.device_info().metal4_mpp_active ? "true" : "false")
+               << ",\"resident\":" << (engine_.is_resident() ? "true" : "false")
                << ",\"kv_mib\":" << engine_.kv_cache_mib()
                << ",\"max_ctx\":" << engine_.max_ctx()
                << ",\"avg_prefill_tps\":" << engine_.avg_prefill_tps()
@@ -907,6 +941,19 @@ void HttpServer::handle_client(int client_fd) {
             ::close(client_fd);
             return;
         }
+
+        struct InflightGuard {
+            std::atomic<int>& cnt;
+            std::atomic<int64_t>& ts;
+            InflightGuard(std::atomic<int>& c, std::atomic<int64_t>& t) : cnt(c), ts(t) {
+                cnt.fetch_add(1);
+                ts.store(unix_now_s());
+            }
+            ~InflightGuard() {
+                ts.store(unix_now_s());
+                cnt.fetch_sub(1);
+            }
+        } inflight_guard(inflight_, last_req_s_);
 
         const int64_t created = unix_now_s();
         const std::string comp_id = "chatcmpl-glint-" + std::to_string(created);

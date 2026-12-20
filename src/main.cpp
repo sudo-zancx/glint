@@ -234,6 +234,7 @@ int main(int argc, char** argv) {
             else if (a == "--port" && i + 1 < argc) scfg.port = static_cast<uint16_t>(std::stoi(argv[++i]));
             else if (a == "--ctx" && i + 1 < argc) opts.max_ctx = static_cast<uint32_t>(std::stoul(argv[++i]));
             else if (a == "--alias" && i + 1 < argc) scfg.model_alias = argv[++i];
+            else if (a == "--idle-unload" && i + 1 < argc) scfg.idle_unload_sec = static_cast<uint32_t>(std::stoul(argv[++i]));
             else if (a == "--prometheus-metrics") scfg.prometheus_metrics = true;
             else if (a == "--no-mpp") opts.use_mpp = false;
         }

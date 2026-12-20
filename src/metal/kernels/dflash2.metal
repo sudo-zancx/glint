@@ -64,6 +64,72 @@ kernel void dflash2_dynamic_conv1d_f32(
     out[pos * p.hidden_size + ch] = acc;
 }
 
+// 1b. Fused DFlash-2 Dynamic Grouped 1D Conv -> Direct FP16 Output (eliminates f32->f16 pass!)
+kernel void dflash2_dynamic_conv1d_to_f16(
+    device const float*       hidden  [[buffer(0)]],
+    device const float*       dynamic [[buffer(1)]],
+    device const float*       base    [[buffer(2)]],
+    device half*              out     [[buffer(3)]],
+    constant DFlashConvParams& p      [[buffer(4)]],
+    uint2                     gid     [[thread_position_in_grid]])
+{
+    const uint ch  = gid.x;
+    const uint pos = gid.y;
+    if (ch >= p.hidden_size || pos >= p.block_size) return;
+
+    const uint n_groups = p.hidden_size / p.group_size;
+    const uint grp      = ch / p.group_size;
+    const uint dyn_row  = pos * (2u * p.kernel_size * n_groups) + p.side * (p.kernel_size * n_groups);
+    const uint base_off = p.side * (p.kernel_size * p.hidden_size);
+
+    float acc = 0.0f;
+    const uint n_taps = min(p.kernel_size, p.block_size);
+    for (uint tap = 0; tap < n_taps; ++tap) {
+        if (pos >= tap) {
+            const float c_dyn  = dynamic[dyn_row + tap * n_groups + grp];
+            const float c_base = base[base_off + tap * p.hidden_size + ch];
+            const float w      = c_dyn + c_base;
+            const float val    = hidden[(pos - tap) * p.hidden_size + ch];
+            acc = fma(w, val, acc);
+        }
+    }
+    out[pos * p.hidden_size + ch] = half(acc);
+}
+
+// 1c. Fused DFlash-2 Dynamic Grouped 1D Conv + Residual Add (eliminates add_residual pass!)
+kernel void dflash2_dynamic_conv1d_res_f32(
+    device const float*       hidden   [[buffer(0)]],
+    device const float*       dynamic  [[buffer(1)]],
+    device const float*       base     [[buffer(2)]],
+    device const float*       residual [[buffer(3)]],
+    device float*             out      [[buffer(4)]],
+    constant DFlashConvParams& p       [[buffer(5)]],
+    uint2                     gid      [[thread_position_in_grid]])
+{
+    const uint ch  = gid.x;
+    const uint pos = gid.y;
+    if (ch >= p.hidden_size || pos >= p.block_size) return;
+
+    const uint n_groups = p.hidden_size / p.group_size;
+    const uint grp      = ch / p.group_size;
+    const uint dyn_row  = pos * (2u * p.kernel_size * n_groups) + p.side * (p.kernel_size * n_groups);
+    const uint base_off = p.side * (p.kernel_size * p.hidden_size);
+
+    float acc = 0.0f;
+    const uint n_taps = min(p.kernel_size, p.block_size);
+    for (uint tap = 0; tap < n_taps; ++tap) {
+        if (pos >= tap) {
+            const float c_dyn  = dynamic[dyn_row + tap * n_groups + grp];
+            const float c_base = base[base_off + tap * p.hidden_size + ch];
+            const float w      = c_dyn + c_base;
+            const float val    = hidden[(pos - tap) * p.hidden_size + ch];
+            acc = fma(w, val, acc);
+        }
+    }
+    const uint idx = pos * p.hidden_size + ch;
+    out[idx] = residual[idx] + acc;
+}
+
 // ----------------------------------------------------------------------------
 // 2. DFlash-2 Pairwise Candidate Lattice Scorer
 //    Scores all (prev_idx, curr_idx) pairs for pos in [1..block_size-1] in parallel:

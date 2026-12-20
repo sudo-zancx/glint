@@ -120,6 +120,11 @@ public:
     bool save_session_slot(const std::string& slot_key, std::string* err = nullptr);
     bool load_session_slot(const std::string& slot_key, std::string* err = nullptr);
 
+    // Zero-RAM idle unload: pages active session to NVMe (.glkv/.gldk), frees GPU KV/scratch
+    // buffers, and advises the OS to reclaim mmap'd weight pages until the next request arrives.
+    bool release_idle_memory();
+    bool is_resident() const { return resident_; }
+
     // Live telemetry metrics for /metrics endpoint
     double   kv_cache_mib() const { return double(kv_layout_.total_bytes) / (1024.0 * 1024.0); }
     uint32_t max_ctx() const { return kv_layout_.max_ctx; }
@@ -156,6 +161,7 @@ private:
     bool            has_draft_ = false;
     bool            has_lora_  = false;
     bool            loaded_    = false;
+    bool            resident_  = false;
 
     uint64_t        total_prompt_tokens_    = 0;
     uint64_t        total_cached_tokens_    = 0;

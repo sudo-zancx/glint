@@ -260,76 +260,228 @@ kernel void capture_layer_hidden_f16(
 }
 
 // ----------------------------------------------------------------------------
-// 6. Super-Fused Post-Norm(1e-8) + Residual Add + Next Pre-Norm(1e-5) -> FP16
-//    Cuts 104 serial dispatches and 104 full-residual DRAM round-trips per pass!
+// 6. Super-Fused [Optional Rank-1 LoRA] + Post-Norm(1e-8) + Residual Add +
+//    Next Pre-Norm(1e-5) -> FP16 (Vectorized float4 + Register-Cached!)
+//    Eliminates 104 full-matrix LoRA RMW passes and 2x DRAM re-reads per pass!
 //    Dispatch: grid = (T_pad, 1, 1), threadgroup = (256, 1, 1)
 // ----------------------------------------------------------------------------
 struct DualNormParams {
     uint64_t w_post_off;
     uint64_t w_pre_off;
+    uint64_t lora_b_off;
     uint32_t T;
     uint32_t D;
+    uint32_t has_lora;
     float    eps_post;  // 1e-8
     float    eps_pre;   // 1e-5
 };
 
 kernel void post_norm_res_and_prenorm_f16(
-    device const float*      X        [[buffer(0)]],
-    device const float*      Residual [[buffer(1)]],
-    device const uchar*      w_base   [[buffer(2)]],
-    device float*            Out_res  [[buffer(3)]],
-    device half*             Out_f16  [[buffer(4)]],
-    constant DualNormParams& p        [[buffer(5)]],
-    uint                     t        [[threadgroup_position_in_grid]],
-    uint                     tid      [[thread_index_in_threadgroup]])
+    device const float*      X           [[buffer(0)]],
+    device const float*      Residual    [[buffer(1)]],
+    device const uchar*      w_base      [[buffer(2)]],
+    device float*            Out_res     [[buffer(3)]],
+    device half*             Out_f16     [[buffer(4)]],
+    device const float*      lora_coeffs [[buffer(5)]],
+    device const uchar*      lora_base   [[buffer(6)]],
+    constant DualNormParams& p           [[buffer(7)]],
+    uint                     t           [[threadgroup_position_in_grid]],
+    uint                     tid         [[thread_index_in_threadgroup]])
 {
     device half* ot_f16 = Out_f16 + uint64_t(t) * p.D;
     if (t >= p.T) {
-        for (uint i = tid; i < p.D; i += 256u) ot_f16[i] = half(0.0h);
+        const uint n4 = p.D >> 2u;
+        device half4* o4 = (device half4*)ot_f16;
+        for (uint i = tid; i < n4; i += 256u) o4[i] = half4(0.0h);
         return;
     }
-    device const float* xt = X + uint64_t(t) * p.D;
-    device const float* rt = Residual + uint64_t(t) * p.D;
-    device float*       ot = Out_res + uint64_t(t) * p.D;
-    device const float* wp = (device const float*)(w_base + p.w_post_off);
-    device const float* wn = (device const float*)(w_base + p.w_pre_off);
 
-    // Pass 1: RMS of X (post-norm)
+    const uint n4 = p.D >> 2u;
+    device const float4* xt4 = (device const float4*)(X + uint64_t(t) * p.D);
+    device const float4* rt4 = (device const float4*)(Residual + uint64_t(t) * p.D);
+    device float4*       ot4 = (device float4*)(Out_res + uint64_t(t) * p.D);
+    device half4*        of4 = (device half4*)ot_f16;
+    device const float4* wp4 = (device const float4*)(w_base + p.w_post_off);
+    device const float4* wn4 = (device const float4*)(w_base + p.w_pre_off);
+    const float lcoeff = p.has_lora ? lora_coeffs[t] : 0.0f;
+    device const float4* lb4 = p.has_lora ? (device const float4*)(lora_base + p.lora_b_off) : nullptr;
+
+    threadgroup float sg[8];
+    threadgroup float inv_post;
+    threadgroup float inv_pre;
+
+    // Fast path: D <= 7168 (Muse Glimmer D=6656 -> n4=1664 -> max 7 float4s/thread in registers!)
+    if (n4 <= 7u * 256u) {
+        float4 reg[7];
+        float ss1 = 0.0f;
+        uint cnt = 0u;
+        for (uint i = tid; i < n4; i += 256u) {
+            float4 v = xt4[i];
+            if (p.has_lora) v = fma(float4(lcoeff), lb4[i], v);
+            reg[cnt++] = v;
+            ss1 += dot(v, v);
+        }
+        ss1 = simd_sum(ss1);
+        if ((tid & 31u) == 0u) sg[tid >> 5u] = ss1;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot1 = simd_sum((tid < 8u) ? sg[tid] : 0.0f);
+        if (tid == 0u) inv_post = rsqrt(tot1 / float(p.D) + p.eps_post);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float sp = inv_post;
+        float ss2 = 0.0f;
+        cnt = 0u;
+        for (uint i = tid; i < n4; i += 256u) {
+            float4 r = fma(reg[cnt] * sp, wp4[i], rt4[i]);
+            reg[cnt++] = r;
+            ot4[i] = r;
+            ss2 += dot(r, r);
+        }
+        ss2 = simd_sum(ss2);
+        if ((tid & 31u) == 0u) sg[tid >> 5u] = ss2;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot2 = simd_sum((tid < 8u) ? sg[tid] : 0.0f);
+        if (tid == 0u) inv_pre = rsqrt(tot2 / float(p.D) + p.eps_pre);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float sn = inv_pre;
+        cnt = 0u;
+        for (uint i = tid; i < n4; i += 256u) {
+            of4[i] = half4(reg[cnt++] * sn * wn4[i]);
+        }
+        return;
+    }
+
+    // Generic fallback for D > 7168
     float ss1 = 0.0f;
-    for (uint i = tid; i < p.D; i += 256u) {
-        float v = xt[i];
-        ss1 = fma(v, v, ss1);
+    for (uint i = tid; i < n4; i += 256u) {
+        float4 v = xt4[i];
+        if (p.has_lora) v = fma(float4(lcoeff), lb4[i], v);
+        ss1 += dot(v, v);
     }
     ss1 = simd_sum(ss1);
-    threadgroup float sg[8];
     if ((tid & 31u) == 0u) sg[tid >> 5u] = ss1;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float tot1 = (tid < 8u) ? sg[tid] : 0.0f;
-    tot1 = simd_sum(tot1);
-    threadgroup float inv_post;
+    float tot1 = simd_sum((tid < 8u) ? sg[tid] : 0.0f);
     if (tid == 0u) inv_post = rsqrt(tot1 / float(p.D) + p.eps_post);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Pass 2: Residual add -> Out_res AND accumulate RMS of Out_res simultaneously!
     const float sp = inv_post;
     float ss2 = 0.0f;
-    for (uint i = tid; i < p.D; i += 256u) {
-        float r = fma(xt[i] * sp, wp[i], rt[i]);
-        ot[i] = r;
-        ss2 = fma(r, r, ss2);
+    for (uint i = tid; i < n4; i += 256u) {
+        float4 v = xt4[i];
+        if (p.has_lora) v = fma(float4(lcoeff), lb4[i], v);
+        float4 r = fma(v * sp, wp4[i], rt4[i]);
+        ot4[i] = r;
+        ss2 += dot(r, r);
     }
     ss2 = simd_sum(ss2);
     if ((tid & 31u) == 0u) sg[tid >> 5u] = ss2;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float tot2 = (tid < 8u) ? sg[tid] : 0.0f;
-    tot2 = simd_sum(tot2);
-    threadgroup float inv_pre;
+    float tot2 = simd_sum((tid < 8u) ? sg[tid] : 0.0f);
     if (tid == 0u) inv_pre = rsqrt(tot2 / float(p.D) + p.eps_pre);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Pass 3: Write pre-normed FP16 activation directly for next MPP GEMM!
     const float sn = inv_pre;
-    for (uint i = tid; i < p.D; i += 256u) {
-        ot_f16[i] = half(ot[i] * sn * wn[i]);
+    for (uint i = tid; i < n4; i += 256u) {
+        of4[i] = half4(ot4[i] * sn * wn4[i]);
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 7. Fused [Optional Rank-1 LoRA] + Post-Norm(1e-8) + Residual Add -> F32
+//    Used on final layer 51 to avoid separate LoRA RMW pass.
+// ----------------------------------------------------------------------------
+kernel void post_norm_res_lora_f32(
+    device const float*      X           [[buffer(0)]],
+    device const float*      Residual    [[buffer(1)]],
+    device const uchar*      w_base      [[buffer(2)]],
+    device float*            Out_res     [[buffer(3)]],
+    device const float*      lora_coeffs [[buffer(4)]],
+    device const uchar*      lora_base   [[buffer(5)]],
+    constant DualNormParams& p           [[buffer(6)]],
+    uint                     t           [[threadgroup_position_in_grid]],
+    uint                     tid         [[thread_index_in_threadgroup]])
+{
+    if (t >= p.T) return;
+    const uint n4 = p.D >> 2u;
+    device const float4* xt4 = (device const float4*)(X + uint64_t(t) * p.D);
+    device const float4* rt4 = (device const float4*)(Residual + uint64_t(t) * p.D);
+    device float4*       ot4 = (device float4*)(Out_res + uint64_t(t) * p.D);
+    device const float4* wp4 = (device const float4*)(w_base + p.w_post_off);
+    const float lcoeff = p.has_lora ? lora_coeffs[t] : 0.0f;
+    device const float4* lb4 = p.has_lora ? (device const float4*)(lora_base + p.lora_b_off) : nullptr;
+
+    threadgroup float sg[8];
+    threadgroup float inv_post;
+
+    float4 reg[7];
+    float ss1 = 0.0f;
+    uint cnt = 0u;
+    for (uint i = tid; i < n4; i += 256u) {
+        float4 v = xt4[i];
+        if (p.has_lora) v = fma(float4(lcoeff), lb4[i], v);
+        if (cnt < 7u) reg[cnt++] = v;
+        ss1 += dot(v, v);
+    }
+    ss1 = simd_sum(ss1);
+    if ((tid & 31u) == 0u) sg[tid >> 5u] = ss1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot1 = simd_sum((tid < 8u) ? sg[tid] : 0.0f);
+    if (tid == 0u) inv_post = rsqrt(tot1 / float(p.D) + p.eps_post);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float sp = inv_post;
+    cnt = 0u;
+    for (uint i = tid; i < n4; i += 256u) {
+        float4 v = (n4 <= 7u * 256u) ? reg[cnt++] : (p.has_lora ? fma(float4(lcoeff), lb4[i], xt4[i]) : xt4[i]);
+        ot4[i] = fma(v * sp, wp4[i], rt4[i]);
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 8. Dual-Output Weighted RMSNorm: writes BOTH F32 and F16 in 1 dispatch!
+//    Eliminates 10 redundant f32->f16 casts per DFlash-2 draft block!
+// ----------------------------------------------------------------------------
+kernel void rms_norm_f32_and_f16(
+    device const float*  X       [[buffer(0)]],
+    device const uchar*  w_base  [[buffer(1)]],
+    device float*        Out_f32 [[buffer(2)]],
+    device half*         Out_f16 [[buffer(3)]],
+    constant NormParams& p       [[buffer(4)]],
+    uint                 t       [[threadgroup_position_in_grid]],
+    uint                 tid     [[thread_index_in_threadgroup]])
+{
+    if (t >= p.T) return;
+    const uint n4 = p.D >> 2u;
+    device const float4* xt4 = (device const float4*)(X + uint64_t(t) * p.D);
+    device float4*       o32 = (device float4*)(Out_f32 + uint64_t(t) * p.D);
+    device half4*        o16 = (device half4*)(Out_f16 + uint64_t(t) * p.D);
+    device const float4* w4  = (device const float4*)(w_base + p.w_off);
+
+    float4 reg[7];
+    float ss = 0.0f;
+    uint cnt = 0u;
+    for (uint i = tid; i < n4; i += 256u) {
+        float4 v = xt4[i];
+        if (cnt < 7u) reg[cnt++] = v;
+        ss += dot(v, v);
+    }
+    ss = simd_sum(ss);
+    threadgroup float sg[8];
+    if ((tid & 31u) == 0u) sg[tid >> 5u] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = simd_sum((tid < 8u) ? sg[tid] : 0.0f);
+    threadgroup float inv_rms;
+    if (tid == 0u) inv_rms = rsqrt(tot / float(p.D) + p.eps);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float s = inv_rms;
+    cnt = 0u;
+    for (uint i = tid; i < n4; i += 256u) {
+        float4 v = (n4 <= 7u * 256u) ? reg[cnt++] : xt4[i];
+        float4 r = v * s * w4[i];
+        o32[i] = r;
+        o16[i] = half4(r);
     }
 }

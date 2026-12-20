@@ -13,6 +13,7 @@ struct ServerConfig {
     uint16_t    port = 8089;
     std::string model_alias = "muse-glimmer-1.5";
     bool        prometheus_metrics = false;
+    uint32_t    idle_unload_sec = 0; // 0 = keep resident; >0 = release GPU/mmap pages after N idle seconds
 };
 
 // Zero-dependency OpenAI-compatible HTTP/1.1 + SSE streaming server.
@@ -34,10 +35,12 @@ public:
 private:
     void handle_client(int client_fd);
 
-    MetalEngine&      engine_;
-    ServerConfig      cfg_;
-    std::atomic<bool> stop_{false};
-    int               listen_fd_ = -1;
+    MetalEngine&         engine_;
+    ServerConfig         cfg_;
+    std::atomic<bool>    stop_{false};
+    std::atomic<int64_t> last_req_s_{0};
+    std::atomic<int>     inflight_{0};
+    int                  listen_fd_ = -1;
 };
 
 } // namespace glint

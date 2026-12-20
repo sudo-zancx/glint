@@ -172,6 +172,121 @@ kernel void q4k_gemv_f32(
     }
 }
 
+// Register-cached Q4_K headers for 4 passes (loaded ONCE per kb instead of 4x across c=0..3!)
+struct Q4KBlockHdrs4 {
+    float    d[4];
+    float    dm[4];
+    uint32_t w0[4];
+    uint32_t w1[4];
+    uint32_t w2[4];
+};
+
+inline void load_q4k_hdrs_64(device const BlockQ4K* w_rows,
+                             uint n0, uint N, uint n_blocks,
+                             uint kb, uint tid,
+                             thread Q4KBlockHdrs4& h) {
+    const uint base_r = tid >> 3u; // 0..15
+    #pragma clang loop unroll(full)
+    for (uint pass = 0; pass < 4u; ++pass) {
+        const uint gn = n0 + base_r + pass * 16u;
+        if (gn < N) {
+            device const BlockQ4K& blk = w_rows[uint64_t(gn) * n_blocks + kb];
+            h.d[pass]  = float(blk.d);
+            h.dm[pass] = float(blk.dmin);
+            device const uint32_t* sw = (device const uint32_t*)blk.scales;
+            h.w0[pass] = sw[0];
+            h.w1[pass] = sw[1];
+            h.w2[pass] = sw[2];
+        } else {
+            h.d[pass] = 0.0f; h.dm[pass] = 0.0f;
+            h.w0[pass] = 0u;  h.w1[pass] = 0u; h.w2[pass] = 0u;
+        }
+    }
+}
+
+inline void unpack_bs_64x64_cached(device const BlockQ4K* w_rows,
+                                   uint n0, uint N, uint n_blocks,
+                                   uint kb, uint c, uint tid,
+                                   const thread Q4KBlockHdrs4& h,
+                                   threadgroup half* Bs) {
+    const uint l8     = tid & 7u;
+    const uint base_r = tid >> 3u;
+
+    #pragma clang loop unroll(full)
+    for (uint pass = 0; pass < 4u; ++pass) {
+        const uint ln = base_r + pass * 16u;
+        const uint gn = n0 + ln;
+        threadgroup half4* dst_lo = (threadgroup half4*)(Bs + ln * 64u + l8 * 4u);
+        threadgroup half4* dst_hi = (threadgroup half4*)(Bs + ln * 64u + 32u + l8 * 4u);
+        if (gn < N) {
+            float sc0, mn0, sc1, mn1;
+            unpack_scales_u32(h.w0[pass], h.w1[pass], h.w2[pass], c, sc0, mn0, sc1, mn1);
+            const float d0 = h.d[pass] * sc0, m0 = -h.dm[pass] * mn0;
+            const float d1 = h.d[pass] * sc1, m1 = -h.dm[pass] * mn1;
+
+            device const BlockQ4K& blk = w_rows[uint64_t(gn) * n_blocks + kb];
+            const uint32_t q4 = ((device const uint32_t*)(blk.qs + c * 32u))[l8];
+            *dst_lo = half4(
+                half(fma(d0, float(q4 & 0x0Fu), m0)),
+                half(fma(d0, float((q4 >> 8u) & 0x0Fu), m0)),
+                half(fma(d0, float((q4 >> 16u) & 0x0Fu), m0)),
+                half(fma(d0, float((q4 >> 24u) & 0x0Fu), m0))
+            );
+            *dst_hi = half4(
+                half(fma(d1, float((q4 >> 4u) & 0x0Fu), m1)),
+                half(fma(d1, float((q4 >> 12u) & 0x0Fu), m1)),
+                half(fma(d1, float((q4 >> 20u) & 0x0Fu), m1)),
+                half(fma(d1, float((q4 >> 28u) & 0x0Fu), m1))
+            );
+        } else {
+            *dst_lo = half4(0.0h);
+            *dst_hi = half4(0.0h);
+        }
+    }
+}
+
+inline void unpack_bs_32x64_coalesced(device const BlockQ4K* w_rows,
+                                      uint n0, uint N, uint n_blocks,
+                                      uint kb, uint c, uint tid,
+                                      threadgroup half* Bs) {
+    const uint l8     = tid & 7u;
+    const uint base_r = tid >> 3u; // 0..15 (only 2 passes for 32 rows!)
+
+    #pragma clang loop unroll(full)
+    for (uint pass = 0; pass < 2u; ++pass) {
+        const uint ln = base_r + pass * 16u;
+        const uint gn = n0 + ln;
+        threadgroup half4* dst_lo = (threadgroup half4*)(Bs + ln * 64u + l8 * 4u);
+        threadgroup half4* dst_hi = (threadgroup half4*)(Bs + ln * 64u + 32u + l8 * 4u);
+        if (gn < N) {
+            device const BlockQ4K& blk = w_rows[uint64_t(gn) * n_blocks + kb];
+            const float d  = float(blk.d);
+            const float dm = float(blk.dmin);
+            float sc0, mn0, sc1, mn1;
+            decode_q4k_scale_pair(blk.scales, c, sc0, mn0, sc1, mn1);
+            const float d0 = d * sc0, m0 = -dm * mn0;
+            const float d1 = d * sc1, m1 = -dm * mn1;
+
+            const uint32_t q4 = ((device const uint32_t*)(blk.qs + c * 32u))[l8];
+            *dst_lo = half4(
+                half(fma(d0, float(q4 & 0x0Fu), m0)),
+                half(fma(d0, float((q4 >> 8u) & 0x0Fu), m0)),
+                half(fma(d0, float((q4 >> 16u) & 0x0Fu), m0)),
+                half(fma(d0, float((q4 >> 24u) & 0x0Fu), m0))
+            );
+            *dst_hi = half4(
+                half(fma(d1, float((q4 >> 4u) & 0x0Fu), m1)),
+                half(fma(d1, float((q4 >> 12u) & 0x0Fu), m1)),
+                half(fma(d1, float((q4 >> 20u) & 0x0Fu), m1)),
+                half(fma(d1, float((q4 >> 28u) & 0x0Fu), m1))
+            );
+        } else {
+            *dst_lo = half4(0.0h);
+            *dst_hi = half4(0.0h);
+        }
+    }
+}
+
 // Helper: 128 threads cooperatively unpack Bs[64 x 64] (half) from Q4_K chunk `c`
 // 8 adjacent threads per row x 16 rows/pass x 4 passes = ONLY 4 coalesced uint32 reads/thread!
 inline void unpack_bs_64x64_coalesced(device const BlockQ4K* w_rows,
@@ -258,10 +373,12 @@ kernel void q4k_gemm_b16_f32(
     auto tB = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(Bs, dextents<int, 2>(64, 64));
 
     for (uint kb = 0; kb < n_blocks; ++kb) {
+        Q4KBlockHdrs4 hdr;
+        load_q4k_hdrs_64(w_rows, n0, p.N, n_blocks, kb, tid, hdr);
         #pragma clang loop unroll(full)
         for (uint c = 0; c < 4u; ++c) {
             const uint k_off = kb * 256u + c * 64u;
-            unpack_bs_64x64_coalesced(w_rows, n0, p.N, n_blocks, kb, c, tid, Bs);
+            unpack_bs_64x64_cached(w_rows, n0, p.N, n_blocks, kb, c, tid, hdr, Bs);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             auto sX = tX.slice<64, 16>(int(k_off), int(t0));
             mm.run(sX, tB, acc);
@@ -345,10 +462,12 @@ kernel void q4k_gemm_b64_f32(
     auto tB = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(Bs, dextents<int, 2>(64, 64));
 
     for (uint kb = 0; kb < n_blocks; ++kb) {
+        Q4KBlockHdrs4 hdr;
+        load_q4k_hdrs_64(w_rows, n0, p.N, n_blocks, kb, tid, hdr);
         #pragma clang loop unroll(full)
         for (uint c = 0; c < 4u; ++c) {
             const uint k_off = kb * 256u + c * 64u;
-            unpack_bs_64x64_coalesced(w_rows, n0, p.N, n_blocks, kb, c, tid, Bs);
+            unpack_bs_64x64_cached(w_rows, n0, p.N, n_blocks, kb, c, tid, hdr, Bs);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             auto sX = tX.slice<64, 64>(int(k_off), int(t0));
             mm.run(sX, tB, acc);
@@ -819,7 +938,7 @@ kernel void q4k_gemv_f16_qkvg_f32(
     }
 }
 
-template <int TILE_M>
+template <int TILE_M, int TILE_N>
 inline void q4k_gemm_qkvg_core(
     device const uchar*     w_base,
     device const half*      X_f16,
@@ -832,7 +951,7 @@ inline void q4k_gemm_qkvg_core(
     uint                    tid,
     threadgroup half*       Bs)
 {
-    const uint gcol0 = tgid.x * 64u;
+    const uint gcol0 = tgid.x * uint(TILE_N);
     const uint t0 = tgid.y * uint(TILE_M);
 
     uint64_t w_off;
@@ -852,7 +971,7 @@ inline void q4k_gemm_qkvg_core(
     device const BlockQ4K* w_rows = (device const BlockQ4K*)(w_base + w_off);
 
 #if defined(GLINT_HAS_MPP) && GLINT_HAS_MPP
-    constexpr auto desc = matmul2d_descriptor(TILE_M, 64, 64, false, true, false,
+    constexpr auto desc = matmul2d_descriptor(TILE_M, TILE_N, 64, false, true, false,
                                               matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<4>> mm;
     auto acc = mm.template get_destination_cooperative_tensor<
@@ -867,17 +986,31 @@ inline void q4k_gemm_qkvg_core(
     const uint T_pad = ((p.T + uint(TILE_M - 1)) / uint(TILE_M)) * uint(TILE_M);
     auto tX = tensor<device half, dextents<int, 2>, tensor_inline>(
         const_cast<device half*>(X_f16), dextents<int, 2>(int(p.K), int(T_pad)));
-    auto tB = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(Bs, dextents<int, 2>(64, 64));
+    auto tB = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(Bs, dextents<int, 2>(64, TILE_N));
 
     for (uint kb = 0; kb < n_blocks; ++kb) {
-        #pragma clang loop unroll(full)
-        for (uint c = 0; c < 4u; ++c) {
-            const uint k_off = kb * 256u + c * 64u;
-            unpack_bs_64x64_coalesced(w_rows, n0, local_N, n_blocks, kb, c, tid, Bs);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            auto sX = tX.template slice<64, TILE_M>(int(k_off), int(t0));
-            mm.run(sX, tB, acc);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+        if constexpr (TILE_N == 32) {
+            #pragma clang loop unroll(full)
+            for (uint c = 0; c < 4u; ++c) {
+                const uint k_off = kb * 256u + c * 64u;
+                unpack_bs_32x64_coalesced(w_rows, n0, local_N, n_blocks, kb, c, tid, Bs);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                auto sX = tX.template slice<64, TILE_M>(int(k_off), int(t0));
+                mm.run(sX, tB, acc);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        } else {
+            Q4KBlockHdrs4 hdr;
+            load_q4k_hdrs_64(w_rows, n0, local_N, n_blocks, kb, tid, hdr);
+            #pragma clang loop unroll(full)
+            for (uint c = 0; c < 4u; ++c) {
+                const uint k_off = kb * 256u + c * 64u;
+                unpack_bs_64x64_cached(w_rows, n0, local_N, n_blocks, kb, c, tid, hdr, Bs);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                auto sX = tX.template slice<64, TILE_M>(int(k_off), int(t0));
+                mm.run(sX, tB, acc);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
         }
     }
 
@@ -893,8 +1026,8 @@ inline void q4k_gemm_qkvg_core(
         }
     }
 #else
-    for (uint idx = tid; idx < uint(TILE_M) * 64u; idx += 128u) {
-        uint lt = idx >> 6u, ln = idx & 63u;
+    for (uint idx = tid; idx < uint(TILE_M) * uint(TILE_N); idx += 128u) {
+        uint lt = idx / uint(TILE_N), ln = idx % uint(TILE_N);
         uint gt = t0 + lt, gn = n0 + ln;
         if (gt >= p.T || gn >= local_N) continue;
         float sum = 0.0f;
@@ -928,8 +1061,8 @@ kernel void q4k_gemm_b16_qkvg_f32(
     uint2                   tgid   [[threadgroup_position_in_grid]],
     uint                    tid    [[thread_index_in_threadgroup]])
 {
-    threadgroup half Bs[64u * 64u];
-    q4k_gemm_qkvg_core<16>(w_base, X_f16, Q_out, K_out, V_out, G_out, p, tgid, tid, Bs);
+    threadgroup half Bs[32u * 64u]; // 4 KiB SRAM -> max Apple M5 occupancy!
+    q4k_gemm_qkvg_core<16, 32>(w_base, X_f16, Q_out, K_out, V_out, G_out, p, tgid, tid, Bs);
 }
 
 kernel void q4k_gemm_b64_qkvg_f32(
@@ -944,7 +1077,7 @@ kernel void q4k_gemm_b64_qkvg_f32(
     uint                    tid    [[thread_index_in_threadgroup]])
 {
     threadgroup half Bs[64u * 64u];
-    q4k_gemm_qkvg_core<64>(w_base, X_f16, Q_out, K_out, V_out, G_out, p, tgid, tid, Bs);
+    q4k_gemm_qkvg_core<64, 64>(w_base, X_f16, Q_out, K_out, V_out, G_out, p, tgid, tid, Bs);
 }
 
 // ----------------------------------------------------------------------------
@@ -1024,7 +1157,7 @@ kernel void q4k_gemv_f16_swiglu_f16(
     }
 }
 
-template <int TILE_M>
+template <int TILE_M, int TILE_N>
 inline void q4k_gemm_swiglu_core(
     device const uchar*          w_base,
     device const half*           X_f16,
@@ -1034,14 +1167,14 @@ inline void q4k_gemm_swiglu_core(
     uint                         tid,
     threadgroup half*            Bs)
 {
-    const uint n0 = tgid.x * 64u;
+    const uint n0 = tgid.x * uint(TILE_N);
     const uint t0 = tgid.y * uint(TILE_M);
     const uint n_blocks = p.K / 256u;
     device const BlockQ4K* wg_rows = (device const BlockQ4K*)(w_base + p.wg_off);
     device const BlockQ4K* wu_rows = (device const BlockQ4K*)(w_base + p.wu_off);
 
 #if defined(GLINT_HAS_MPP) && GLINT_HAS_MPP
-    constexpr auto desc = matmul2d_descriptor(TILE_M, 64, 64, false, true, false,
+    constexpr auto desc = matmul2d_descriptor(TILE_M, TILE_N, 64, false, true, false,
                                               matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<4>> mm;
     auto acc_g = mm.template get_destination_cooperative_tensor<
@@ -1061,23 +1194,44 @@ inline void q4k_gemm_swiglu_core(
     const uint T_pad = ((p.T + uint(TILE_M - 1)) / uint(TILE_M)) * uint(TILE_M);
     auto tX = tensor<device half, dextents<int, 2>, tensor_inline>(
         const_cast<device half*>(X_f16), dextents<int, 2>(int(p.K), int(T_pad)));
-    auto tB = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(Bs, dextents<int, 2>(64, 64));
+    auto tB = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(Bs, dextents<int, 2>(64, TILE_N));
 
     for (uint kb = 0; kb < n_blocks; ++kb) {
-        #pragma clang loop unroll(full)
-        for (uint c = 0; c < 4u; ++c) {
-            const uint k_off = kb * 256u + c * 64u;
-            auto sX = tX.template slice<64, TILE_M>(int(k_off), int(t0));
+        if constexpr (TILE_N == 32) {
+            #pragma clang loop unroll(full)
+            for (uint c = 0; c < 4u; ++c) {
+                const uint k_off = kb * 256u + c * 64u;
+                auto sX = tX.template slice<64, TILE_M>(int(k_off), int(t0));
 
-            unpack_bs_64x64_coalesced(wg_rows, n0, p.N, n_blocks, kb, c, tid, Bs);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            mm.run(sX, tB, acc_g);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+                unpack_bs_32x64_coalesced(wg_rows, n0, p.N, n_blocks, kb, c, tid, Bs);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                mm.run(sX, tB, acc_g);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            unpack_bs_64x64_coalesced(wu_rows, n0, p.N, n_blocks, kb, c, tid, Bs);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            mm.run(sX, tB, acc_u);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+                unpack_bs_32x64_coalesced(wu_rows, n0, p.N, n_blocks, kb, c, tid, Bs);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                mm.run(sX, tB, acc_u);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        } else {
+            Q4KBlockHdrs4 hdr_g, hdr_u;
+            load_q4k_hdrs_64(wg_rows, n0, p.N, n_blocks, kb, tid, hdr_g);
+            load_q4k_hdrs_64(wu_rows, n0, p.N, n_blocks, kb, tid, hdr_u);
+            #pragma clang loop unroll(full)
+            for (uint c = 0; c < 4u; ++c) {
+                const uint k_off = kb * 256u + c * 64u;
+                auto sX = tX.template slice<64, TILE_M>(int(k_off), int(t0));
+
+                unpack_bs_64x64_cached(wg_rows, n0, p.N, n_blocks, kb, c, tid, hdr_g, Bs);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                mm.run(sX, tB, acc_g);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                unpack_bs_64x64_cached(wu_rows, n0, p.N, n_blocks, kb, c, tid, hdr_u, Bs);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                mm.run(sX, tB, acc_u);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
         }
     }
 
@@ -1099,8 +1253,8 @@ inline void q4k_gemm_swiglu_core(
         }
     }
 #else
-    for (uint idx = tid; idx < uint(TILE_M) * 64u; idx += 128u) {
-        uint lt = idx >> 6u, ln = idx & 63u;
+    for (uint idx = tid; idx < uint(TILE_M) * uint(TILE_N); idx += 128u) {
+        uint lt = idx / uint(TILE_N), ln = idx % uint(TILE_N);
         uint gt = t0 + lt, gn = n0 + ln;
         if (gn >= p.N) continue;
         if (gt >= p.T) { Out_f16[uint64_t(gt) * p.N + gn] = half(0.0h); continue; }
@@ -1141,8 +1295,8 @@ kernel void q4k_gemm_b16_swiglu_f16(
     uint2                        tgid    [[threadgroup_position_in_grid]],
     uint                         tid     [[thread_index_in_threadgroup]])
 {
-    threadgroup half Bs[64u * 64u];
-    q4k_gemm_swiglu_core<16>(w_base, X_f16, Out_f16, p, tgid, tid, Bs);
+    threadgroup half Bs[32u * 64u]; // 4 KiB SRAM -> max Apple M5 occupancy!
+    q4k_gemm_swiglu_core<16, 32>(w_base, X_f16, Out_f16, p, tgid, tid, Bs);
 }
 
 kernel void q4k_gemm_b64_swiglu_f16(
@@ -1154,5 +1308,159 @@ kernel void q4k_gemm_b64_swiglu_f16(
     uint                         tid     [[thread_index_in_threadgroup]])
 {
     threadgroup half Bs[64u * 64u];
-    q4k_gemm_swiglu_core<64>(w_base, X_f16, Out_f16, p, tgid, tid, Bs);
+    q4k_gemm_swiglu_core<64, 64>(w_base, X_f16, Out_f16, p, tgid, tid, Bs);
+}
+
+// ----------------------------------------------------------------------------
+// 10. Ultra-Light Vectorized Rank-1 LoRA Dot Product: coeffs[t] = scale * dot(X_f16[t], A)
+//     Writes only 4*T bytes (64 bytes at B=16!) so post_norm_res_and_prenorm_f16
+//     fuses the LoRA update in registers with ZERO read-modify-write of Y!
+//     Dispatch: grid = (T, 1, 1), threadgroup = (256, 1, 1)
+// ----------------------------------------------------------------------------
+kernel void lora_dot_f16(
+    device const half*     X         [[buffer(0)]],
+    device float*          Coeffs    [[buffer(1)]],
+    device const uchar*    lora_base [[buffer(2)]],
+    constant Q4KMatParams& p         [[buffer(3)]],
+    uint                   t         [[threadgroup_position_in_grid]],
+    uint                   tid       [[thread_index_in_threadgroup]])
+{
+    if (t >= p.T) return;
+    if (!p.has_lora) {
+        if (tid == 0u) Coeffs[t] = 0.0f;
+        return;
+    }
+    const uint k4 = p.K >> 2u;
+    device const half4*  xt4 = (device const half4*)(X + uint64_t(t) * p.K);
+    device const float4* a4  = (device const float4*)(lora_base + p.lora_a_off);
+
+    float partial = 0.0f;
+    for (uint i = tid; i < k4; i += 256u) {
+        partial += dot(float4(xt4[i]), a4[i]);
+    }
+    partial = simd_sum(partial);
+
+    threadgroup float sg_sums[8];
+    if ((tid & 31u) == 0u) sg_sums[tid >> 5u] = partial;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float tot = simd_sum((tid < 8u) ? sg_sums[tid] : 0.0f);
+    if (tid == 0u) Coeffs[t] = p.lora_scale * tot;
+}
+
+// ----------------------------------------------------------------------------
+// 11. Apple M5 Metal 4 MPP N_TILE=32 Q4_K GEMM (16x32x64, ONLY 4 KiB SRAM!)
+//     Produces 2x threadgroups on N=6656 (208 vs 104 TGs on 40 M5 Max cores),
+//     eliminating tail-wave underutilization on attn_output and ffn_down!
+//     Dispatch: grid = ((N + 31)/32, (T + 15)/16, 1), threadgroup = (128, 1, 1)
+// ----------------------------------------------------------------------------
+kernel void q4k_gemm_b16_n32_f32(
+    device const uchar*     w_base    [[buffer(0)]],
+    device const half*      X_f16     [[buffer(1)]],
+    device float*           Y         [[buffer(2)]],
+    device const uchar*     lora_base [[buffer(3)]],
+    constant Q4KMatParams&  p         [[buffer(4)]],
+    uint2                   tgid      [[threadgroup_position_in_grid]],
+    uint                    tid       [[thread_index_in_threadgroup]])
+{
+    threadgroup half Bs[32u * 64u]; // ONLY 4 KiB SRAM!
+
+    const uint n0 = tgid.x * 32u;
+    const uint t0 = tgid.y * 16u;
+    const uint n_blocks = p.K / 256u;
+    device const BlockQ4K* w_rows = (device const BlockQ4K*)(w_base + p.w_off);
+
+#if defined(GLINT_HAS_MPP) && GLINT_HAS_MPP
+    constexpr auto desc = matmul2d_descriptor(16, 32, 64, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> mm;
+    auto acc = mm.template get_destination_cooperative_tensor<
+        tensor<device half, dextents<int, 2>, tensor_inline>,
+        tensor<threadgroup half, dextents<int, 2>, tensor_inline>,
+        float>();
+    #pragma clang loop unroll(full)
+    for (unsigned short i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    }
+
+    const uint T_pad = ((p.T + 15u) / 16u) * 16u;
+    auto tX = tensor<device half, dextents<int, 2>, tensor_inline>(
+        const_cast<device half*>(X_f16), dextents<int, 2>(int(p.K), int(T_pad)));
+    auto tB = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(Bs, dextents<int, 2>(64, 32));
+
+    const uint l8     = tid & 7u;
+    const uint base_r = tid >> 3u; // 0..15 (only 2 passes for 32 rows!)
+
+    for (uint kb = 0; kb < n_blocks; ++kb) {
+        float    hd[2], hdm[2];
+        uint32_t hw0[2], hw1[2], hw2[2];
+        #pragma clang loop unroll(full)
+        for (uint pass = 0; pass < 2u; ++pass) {
+            const uint gn = n0 + base_r + pass * 16u;
+            if (gn < p.N) {
+                device const BlockQ4K& blk = w_rows[uint64_t(gn) * n_blocks + kb];
+                hd[pass]  = float(blk.d);
+                hdm[pass] = float(blk.dmin);
+                device const uint32_t* sw = (device const uint32_t*)blk.scales;
+                hw0[pass] = sw[0]; hw1[pass] = sw[1]; hw2[pass] = sw[2];
+            } else {
+                hd[pass] = 0.0f; hdm[pass] = 0.0f;
+                hw0[pass] = 0u; hw1[pass] = 0u; hw2[pass] = 0u;
+            }
+        }
+
+        #pragma clang loop unroll(full)
+        for (uint c = 0; c < 4u; ++c) {
+            const uint k_off = kb * 256u + c * 64u;
+            #pragma clang loop unroll(full)
+            for (uint pass = 0; pass < 2u; ++pass) {
+                const uint ln = base_r + pass * 16u;
+                const uint gn = n0 + ln;
+                threadgroup half4* dst_lo = (threadgroup half4*)(Bs + ln * 64u + l8 * 4u);
+                threadgroup half4* dst_hi = (threadgroup half4*)(Bs + ln * 64u + 32u + l8 * 4u);
+                if (gn < p.N) {
+                    float sc0, mn0, sc1, mn1;
+                    unpack_scales_u32(hw0[pass], hw1[pass], hw2[pass], c, sc0, mn0, sc1, mn1);
+                    const float d0 = hd[pass] * sc0, m0 = -hdm[pass] * mn0;
+                    const float d1 = hd[pass] * sc1, m1 = -hdm[pass] * mn1;
+                    device const BlockQ4K& blk = w_rows[uint64_t(gn) * n_blocks + kb];
+                    const uint32_t q4 = ((device const uint32_t*)(blk.qs + c * 32u))[l8];
+                    *dst_lo = half4(
+                        half(fma(d0, float(q4 & 0x0Fu), m0)),
+                        half(fma(d0, float((q4 >> 8u) & 0x0Fu), m0)),
+                        half(fma(d0, float((q4 >> 16u) & 0x0Fu), m0)),
+                        half(fma(d0, float((q4 >> 24u) & 0x0Fu), m0))
+                    );
+                    *dst_hi = half4(
+                        half(fma(d1, float((q4 >> 4u) & 0x0Fu), m1)),
+                        half(fma(d1, float((q4 >> 12u) & 0x0Fu), m1)),
+                        half(fma(d1, float((q4 >> 20u) & 0x0Fu), m1)),
+                        half(fma(d1, float((q4 >> 28u) & 0x0Fu), m1))
+                    );
+                } else {
+                    *dst_lo = half4(0.0h);
+                    *dst_hi = half4(0.0h);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            auto sX = tX.slice<64, 16>(int(k_off), int(t0));
+            mm.run(sX, tB, acc);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (unsigned short i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) {
+            auto coord = acc.get_multidimensional_index(i);
+            const uint gn = n0 + uint(coord[0]);
+            const uint gt = t0 + uint(coord[1]);
+            if (gt < p.T && gn < p.N) {
+                Y[uint64_t(gt) * p.N + gn] = acc[i];
+            }
+        }
+    }
+#else
+    (void)Bs; (void)w_rows; (void)n0; (void)t0; (void)n_blocks; (void)X_f16; (void)Y; (void)lora_base; (void)tid;
+#endif
 }
