@@ -2187,7 +2187,8 @@ bool MetalEngine::generate(const std::vector<int32_t>& prompt_tokens,
         std::mt19937_64 step_rng(params.seed);
         const auto* logits_ptr = static_cast<const float*>([impl_->buf_logits contents]);
         int32_t next_tok = sample_token_logits(logits_ptr, cfg_.vocab_size,
-                                               params.temperature, params.top_k, params.top_p, step_rng());
+                                               params.temperature, params.top_k, params.top_p, step_rng(),
+                                               params.min_p, params.repeat_penalty, &impl_->cached_tokens);
 
         auto is_stop_tok = [&](int32_t tok) -> bool {
             if (params.ignore_eos) return false;
@@ -2319,7 +2320,10 @@ bool MetalEngine::generate(const std::vector<int32_t>& prompt_tokens,
                         step_rng(),
                         params.top_k,
                         params.top_p,
-                        nullptr);
+                        nullptr,
+                        params.min_p,
+                        params.repeat_penalty,
+                        &impl_->cached_tokens);
                 }
                 auto c3 = std::chrono::steady_clock::now();
                 prof_cpu_ms += std::chrono::duration<double, std::milli>(c3 - c2).count();
@@ -2407,7 +2411,8 @@ bool MetalEngine::generate(const std::vector<int32_t>& prompt_tokens,
 
                 const auto* row = static_cast<const float*>([impl_->buf_logits contents]);
                 int32_t tok = sample_token_logits(row, cfg_.vocab_size,
-                                                  params.temperature, params.top_k, params.top_p, step_rng());
+                                                  params.temperature, params.top_k, params.top_p, step_rng(),
+                                                  params.min_p, params.repeat_penalty, &impl_->cached_tokens);
                 if (is_stop_tok(tok)) break;
                 if (!emit_tok(tok) || cancelled()) break;
                 anchor_tok = tok;

@@ -501,7 +501,18 @@ std::string Tokenizer::format_chat(const std::vector<ChatMessage>& messages,
                 << ", \"description\": " << esc_template_text(json_quote_str(t.description))
                 << ", \"parameters\": " << esc_template_text(params) << "}";
         }
-        sys << "\n\nTool Use Constraints:\n"
+        sys << "\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n"
+            << "(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n"
+            << "to=example_tool_name_1.example_function_name_1\n\n"
+            << "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n"
+            << "<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n"
+            << "</atem:invoke>\n</atem:function_calls>\n\n"
+            << "to=example_tool_name_2.example_function_name_2\n\n"
+            << "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n"
+            << "<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n"
+            << "<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n"
+            << "</atem:invoke>\n</atem:function_calls>\n\n"
+            << "Tool Use Constraints:\n"
             << "You can only invoke one tool call in a single message. To invoke multiple tools in parallel, "
             << "emit them across separate messages in the same assistant turn, one per message.";
     }

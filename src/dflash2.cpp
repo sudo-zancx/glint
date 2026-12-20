@@ -96,7 +96,10 @@ static int32_t argmax_row(const float* logits, uint32_t V) {
 }
 
 static std::vector<std::pair<int32_t, float>> build_filtered_target_dist(
-    const float* logits, uint32_t V, float temperature, uint32_t top_k, float top_p) {
+    const float* logits, uint32_t V, float temperature, uint32_t top_k, float top_p,
+    float min_p = 0.05f, float repeat_penalty = 1.0f,
+    const std::vector<int32_t>* recent_tokens = nullptr,
+    const std::vector<int32_t>* extra_recent = nullptr, uint32_t extra_n = 0) {
     const uint32_t k = (top_k > 0 && top_k < V) ? top_k : std::min<uint32_t>(V, 128u);
     const float t_eff = std::max(temperature, 1e-4f);
 
@@ -119,6 +122,32 @@ static std::vector<std::pair<int32_t, float>> build_filtered_target_dist(
     if (top.empty()) {
         return {{argmax_row(logits, V), 1.0f}};
     }
+
+    // Optional gentle repeat penalty on last 64 tokens (only applied to the ~10-40 surviving candidates!)
+    if (repeat_penalty > 1.0f && ((recent_tokens && !recent_tokens->empty()) || extra_n > 0u)) {
+        auto is_recent = [&](int32_t tok) -> bool {
+            if (extra_recent && extra_n > 0u) {
+                const uint32_t en = std::min<uint32_t>(extra_n, static_cast<uint32_t>(extra_recent->size()));
+                for (uint32_t j = 0; j < en; ++j) {
+                    if ((*extra_recent)[j] == tok) return true;
+                }
+            }
+            if (recent_tokens && !recent_tokens->empty()) {
+                const size_t n = recent_tokens->size();
+                const size_t start = (n > 64u) ? (n - 64u) : 0u;
+                for (size_t j = start; j < n; ++j) {
+                    if ((*recent_tokens)[j] == tok) return true;
+                }
+            }
+            return false;
+        };
+        for (auto& kv : top) {
+            if (is_recent(kv.second)) {
+                kv.first = (kv.first > 0.0f) ? (kv.first / repeat_penalty) : (kv.first * repeat_penalty);
+            }
+        }
+    }
+
     auto desc_cmp = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
         return a.first > b.first;
     };
@@ -130,16 +159,32 @@ static std::vector<std::pair<int32_t, float>> build_filtered_target_dist(
     }
 
     const float inv_t = 1.0f / t_eff;
+    const float best_l = top[0].first;
     double sum = 0.0;
     std::vector<std::pair<int32_t, float>> probs;
     probs.reserve(top.size());
     for (const auto& kv : top) {
-        float p = std::exp((kv.first - max_l) * inv_t);
+        float p = std::exp((kv.first - best_l) * inv_t);
         probs.emplace_back(kv.second, p);
         sum += p;
     }
     if (sum <= 0.0) return {{top[0].second, 1.0f}};
     for (auto& kv : probs) kv.second = static_cast<float>(kv.second / sum);
+
+    // min_p filter (standard llama.cpp default 0.05): drops noisy softcap tail tokens (< min_p * p_max)
+    if (min_p > 0.0f && min_p < 1.0f && probs.size() > 1) {
+        const float thresh = min_p * probs[0].second;
+        size_t keep = 1;
+        while (keep < probs.size() && probs[keep].second >= thresh) ++keep;
+        if (keep < probs.size()) {
+            probs.resize(keep);
+            double renorm = 0.0;
+            for (const auto& kv : probs) renorm += kv.second;
+            if (renorm > 0.0) {
+                for (auto& kv : probs) kv.second = static_cast<float>(kv.second / renorm);
+            }
+        }
+    }
 
     if (top_p > 0.0f && top_p < 1.0f && probs.size() > 1) {
         double cum = 0.0;
@@ -164,12 +209,16 @@ int32_t sample_token_logits(const float* logits,
                             float temperature,
                             uint32_t top_k,
                             float top_p,
-                            uint64_t rng_seed) {
+                            uint64_t rng_seed,
+                            float min_p,
+                            float repeat_penalty,
+                            const std::vector<int32_t>* recent_tokens) {
     if (vocab_size == 0 || logits == nullptr) return 0;
     if (temperature <= 0.0f || top_k == 1u) {
         return argmax_row(logits, vocab_size);
     }
-    auto probs = build_filtered_target_dist(logits, vocab_size, temperature, top_k, top_p);
+    auto probs = build_filtered_target_dist(logits, vocab_size, temperature, top_k, top_p,
+                                            min_p, repeat_penalty, recent_tokens);
     std::mt19937_64 rng(rng_seed);
     double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
     for (const auto& kv : probs) {
@@ -234,7 +283,10 @@ SpeculativeVerifyResult dflash2_verify_block(
     uint64_t rng_seed,
     uint32_t top_k,
     float top_p,
-    const std::vector<std::vector<std::pair<int32_t, float>>>* draft_probs) {
+    const std::vector<std::vector<std::pair<int32_t, float>>>* draft_probs,
+    float min_p,
+    float repeat_penalty,
+    const std::vector<int32_t>* recent_tokens) {
     SpeculativeVerifyResult res;
     if (draft_tokens.empty() || target_logits == nullptr || vocab_size == 0) return res;
 
@@ -263,7 +315,8 @@ SpeculativeVerifyResult dflash2_verify_block(
 
     for (uint32_t p = 0; p + 1 < B; ++p) {
         const float* row = target_logits + static_cast<size_t>(p) * vocab_size;
-        auto p_dist = build_filtered_target_dist(row, vocab_size, temperature, top_k, top_p);
+        auto p_dist = build_filtered_target_dist(row, vocab_size, temperature, top_k, top_p,
+                                                 min_p, repeat_penalty, recent_tokens, &draft_tokens, p + 1u);
         const int32_t d_tok = draft_tokens[p + 1];
 
         float p_d = 0.0f;
@@ -319,7 +372,7 @@ SpeculativeVerifyResult dflash2_verify_block(
     // All B-1 drafted tokens accepted: sample bonus token from position B-1
     const int32_t bonus = sample_token_logits(
         target_logits + static_cast<size_t>(B - 1) * vocab_size,
-        vocab_size, temperature, top_k, top_p, rng());
+        vocab_size, temperature, top_k, top_p, rng(), min_p, repeat_penalty, recent_tokens);
     res.accepted_tokens.push_back(bonus);
     return res;
 }
