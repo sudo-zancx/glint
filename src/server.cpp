@@ -749,7 +749,7 @@ void HttpServer::handle_client(int client_fd) {
 
     if (method == "GET" && path == "/health") {
         std::ostringstream js;
-        js << "{\"status\":\"ok\",\"engine\":\"glint\",\"version\":\"0.3.0\",\"device\":\""
+        js << "{\"status\":\"ok\",\"engine\":\"glint\",\"version\":\"0.4.0\",\"device\":\""
            << json_escape(engine_.device_info().name)
            << "\",\"metal4_mpp\":" << (engine_.device_info().metal4_mpp_active ? "true" : "false")
            << ",\"resident\":" << (engine_.is_resident() ? "true" : "false")
@@ -805,7 +805,7 @@ void HttpServer::handle_client(int client_fd) {
         } else {
             std::ostringstream js;
             js << std::fixed << std::setprecision(2)
-               << "{\"engine\":\"glint\",\"version\":\"0.3.0\",\"device\":\""
+               << "{\"engine\":\"glint\",\"version\":\"0.4.0\",\"device\":\""
                << json_escape(engine_.device_info().name)
                << "\",\"metal4_mpp\":" << (engine_.device_info().metal4_mpp_active ? "true" : "false")
                << ",\"resident\":" << (engine_.is_resident() ? "true" : "false")

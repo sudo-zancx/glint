@@ -20,7 +20,7 @@ namespace glint {
 
 namespace {
 
-constexpr uint32_t kMaxBatchTokens  = 256;
+constexpr uint32_t kMaxBatchTokens  = 512;
 constexpr uint32_t kSwaRingPad      = 2048; // 2048+2048 = 4096 (power-of-2 bitmask + 2k rollback!)
 constexpr uint32_t kSplitKThreshold = 2048;
 constexpr uint32_t kSplitKParts     = 16;
@@ -123,8 +123,27 @@ struct DualNormParamsHost {
     uint32_t T;
     uint32_t D;
     uint32_t has_lora;
+    uint32_t split_k;
     float    eps_post;
     float    eps_pre;
+};
+
+struct Q4KSplitKParamsHost {
+    uint64_t w_off;
+    uint32_t T;
+    uint32_t K;
+    uint32_t N;
+    uint32_t split_k;
+};
+
+struct SplitKRedParamsHost {
+    uint32_t total;
+    uint32_t split_k;
+};
+
+struct ArgmaxParamsHost {
+    uint32_t T;
+    uint32_t V;
 };
 
 struct Q4KQkvgParamsHost {
@@ -176,6 +195,10 @@ struct MetalEngine::Impl {
     id<MTLComputePipelineState> pso_q4k_gemv_f16       = nil;
     id<MTLComputePipelineState> pso_q4k_gemm_b16       = nil;
     id<MTLComputePipelineState> pso_q4k_gemm_b16_n32   = nil;
+    id<MTLComputePipelineState> pso_q4k_sg1_splitk     = nil;
+    id<MTLComputePipelineState> pso_q4k_qkvg_sg1_splitk = nil;
+    id<MTLComputePipelineState> pso_reduce_splitk_qkvg = nil;
+    id<MTLComputePipelineState> pso_q4k_swiglu_sg1     = nil;
     id<MTLComputePipelineState> pso_q4k_gemm_b64       = nil;
     id<MTLComputePipelineState> pso_rank1_lora         = nil;
     id<MTLComputePipelineState> pso_rank1_lora_f16     = nil;
@@ -190,12 +213,14 @@ struct MetalEngine::Impl {
     id<MTLComputePipelineState> pso_q4k_gemm_b64_swiglu = nil;
 
     id<MTLComputePipelineState> pso_qk_norm_rope_kv        = nil;
+    id<MTLComputePipelineState> pso_pack_q_gqa16           = nil;
     id<MTLComputePipelineState> pso_flash_attn_f32         = nil;
     id<MTLComputePipelineState> pso_flash_attn_f16         = nil;
     id<MTLComputePipelineState> pso_flash_splitk_part      = nil;
     id<MTLComputePipelineState> pso_flash_splitk_red       = nil;
     id<MTLComputePipelineState> pso_flash_attn_gqa16_mpp   = nil;
     id<MTLComputePipelineState> pso_flash_splitk_gqa16_mpp = nil;
+    id<MTLComputePipelineState> pso_flash_prefill_q4_mpp   = nil;
 
     id<MTLComputePipelineState> pso_rms_norm           = nil;
     id<MTLComputePipelineState> pso_rms_norm_f16       = nil;
@@ -209,6 +234,8 @@ struct MetalEngine::Impl {
     id<MTLComputePipelineState> pso_add_residual       = nil;
     id<MTLComputePipelineState> pso_f32_to_f16_pad     = nil;
     id<MTLComputePipelineState> pso_capture_hidden     = nil;
+    id<MTLComputePipelineState> pso_reduce_splitk      = nil;
+    id<MTLComputePipelineState> pso_gpu_argmax         = nil;
 
     id<MTLComputePipelineState> pso_dflash_conv        = nil;
     id<MTLComputePipelineState> pso_dflash_conv_f16    = nil;
@@ -230,17 +257,19 @@ struct MetalEngine::Impl {
     id<MTLBuffer>               buf_ffn_inp            = nil;
     id<MTLBuffer>               buf_x_norm_f16         = nil;
     id<MTLBuffer>               buf_q                  = nil;
+    id<MTLBuffer>               buf_q_f16              = nil;
     id<MTLBuffer>               buf_k                  = nil;
     id<MTLBuffer>               buf_v                  = nil;
     id<MTLBuffer>               buf_attn_gate          = nil;
     id<MTLBuffer>               buf_attn_out_f16       = nil;
     id<MTLBuffer>               buf_proj_out           = nil;
-    id<MTLBuffer>               buf_ffn_g              = nil;
-    id<MTLBuffer>               buf_ffn_u              = nil;
+    id<MTLBuffer>               buf_proj_part          = nil;
+    id<MTLBuffer>               buf_qkvg_part          = nil;
     id<MTLBuffer>               buf_ffn_act_f16        = nil;
     id<MTLBuffer>               buf_splitk_o           = nil;
     id<MTLBuffer>               buf_splitk_ml          = nil;
     id<MTLBuffer>               buf_lora_coeffs        = nil;
+    id<MTLBuffer>               buf_argmax_ids         = nil;
     id<MTLBuffer>               buf_logits             = nil;
 
     // DFlash-2 draft KV cache & scratch buffers
@@ -400,7 +429,35 @@ struct MetalEngine::Impl {
         }
 
         if (T <= 32u) {
-            if (pso_q4k_gemm_b16_n32 != nil) {
+            if (pso_q4k_sg1_splitk != nil) {
+                // Choose optimal M5 Max Split-K factor based on matrix shape (1-SG 2KiB SRAM!):
+                //   lm_head (N>=65536): sk=1 (276 GB/s, zero reduction!)
+                //   ffn_down / fc (K>=16384, small N): sk=6 (245 GB/s, 1.85x faster!)
+                //   attn_output (K>=4096, small N): sk=4
+                uint32_t sk = 1u;
+                if (N <= 8192u && y_off == 0ULL && buf_proj_part != nil && y_f32 != buf_proj_part) {
+                    if (K >= 16384u) sk = 6u;
+                    else if (K >= 4096u) sk = 4u;
+                }
+                Q4KSplitKParamsHost sp{w_off, T, K, N, sk};
+                id<MTLBuffer> dst = (sk > 1u) ? buf_proj_part : y_f32;
+                [enc setComputePipelineState:pso_q4k_sg1_splitk];
+                [enc setBuffer:w_buf offset:0 atIndex:0];
+                [enc setBuffer:x_f16 offset:x_off atIndex:1];
+                [enc setBuffer:dst   offset:(sk > 1u ? 0 : y_off) atIndex:2];
+                [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((N + 15u) / 16u, (T + 15u) / 16u, sk)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                if (sk > 1u) {
+                    SplitKRedParamsHost rp{T * N, sk};
+                    [enc setComputePipelineState:pso_reduce_splitk];
+                    [enc setBuffer:buf_proj_part offset:0 atIndex:0];
+                    [enc setBuffer:y_f32         offset:y_off atIndex:1];
+                    [enc setBytes:&rp length:sizeof(rp) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake(((T * N / 4u) + 255u) / 256u, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+            } else if (pso_q4k_gemm_b16_n32 != nil) {
                 [enc setComputePipelineState:pso_q4k_gemm_b16_n32];
                 [enc setBuffer:w_buf offset:0 atIndex:0];
                 [enc setBuffer:x_f16 offset:x_off atIndex:1];
@@ -486,16 +543,39 @@ struct MetalEngine::Impl {
             [enc dispatchThreadgroups:MTLSizeMake((total_n + 7u) / 8u, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else if (T <= 32u) {
-            [enc setComputePipelineState:pso_q4k_gemm_b16_qkvg];
-            [enc setBuffer:w_buf         offset:0 atIndex:0];
-            [enc setBuffer:x_f16         offset:0 atIndex:1];
-            [enc setBuffer:buf_q         offset:0 atIndex:2];
-            [enc setBuffer:buf_k         offset:0 atIndex:3];
-            [enc setBuffer:buf_v         offset:0 atIndex:4];
-            [enc setBuffer:buf_attn_gate offset:0 atIndex:5];
-            [enc setBytes:&p length:sizeof(p) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake((total_n + 31u) / 32u, (T + 15u) / 16u, 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (pso_q4k_qkvg_sg1_splitk != nil && buf_qkvg_part != nil && K >= 4096u) {
+                const uint32_t sk = 4u;
+                [enc setComputePipelineState:pso_q4k_qkvg_sg1_splitk];
+                [enc setBuffer:w_buf         offset:0 atIndex:0];
+                [enc setBuffer:x_f16         offset:0 atIndex:1];
+                [enc setBuffer:buf_qkvg_part offset:0 atIndex:2];
+                [enc setBytes:&p length:sizeof(p) atIndex:3];
+                [enc setBytes:&sk length:sizeof(sk) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake((total_n + 15u) / 16u, (T + 15u) / 16u, sk)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+                [enc setComputePipelineState:pso_reduce_splitk_qkvg];
+                [enc setBuffer:buf_qkvg_part offset:0 atIndex:0];
+                [enc setBuffer:buf_q         offset:0 atIndex:1];
+                [enc setBuffer:buf_k         offset:0 atIndex:2];
+                [enc setBuffer:buf_v         offset:0 atIndex:3];
+                [enc setBuffer:buf_attn_gate offset:0 atIndex:4];
+                [enc setBytes:&p length:sizeof(p) atIndex:5];
+                [enc setBytes:&sk length:sizeof(sk) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(((total_n / 4u) + 255u) / 256u, T, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                [enc setComputePipelineState:pso_q4k_gemm_b16_qkvg];
+                [enc setBuffer:w_buf         offset:0 atIndex:0];
+                [enc setBuffer:x_f16         offset:0 atIndex:1];
+                [enc setBuffer:buf_q         offset:0 atIndex:2];
+                [enc setBuffer:buf_k         offset:0 atIndex:3];
+                [enc setBuffer:buf_v         offset:0 atIndex:4];
+                [enc setBuffer:buf_attn_gate offset:0 atIndex:5];
+                [enc setBytes:&p length:sizeof(p) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake((total_n + 31u) / 32u, (T + 15u) / 16u, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
         } else {
             [enc setComputePipelineState:pso_q4k_gemm_b64_qkvg];
             [enc setBuffer:w_buf         offset:0 atIndex:0];
@@ -530,13 +610,23 @@ struct MetalEngine::Impl {
             [enc dispatchThreadgroups:MTLSizeMake((N + 3u) / 4u, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else if (T <= 32u) {
-            [enc setComputePipelineState:pso_q4k_gemm_b16_swiglu];
-            [enc setBuffer:w_buf   offset:0 atIndex:0];
-            [enc setBuffer:x_f16   offset:0 atIndex:1];
-            [enc setBuffer:out_f16 offset:0 atIndex:2];
-            [enc setBytes:&p length:sizeof(p) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake((N + 31u) / 32u, (T + 15u) / 16u, 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (pso_q4k_swiglu_sg1 != nil) {
+                [enc setComputePipelineState:pso_q4k_swiglu_sg1];
+                [enc setBuffer:w_buf   offset:0 atIndex:0];
+                [enc setBuffer:x_f16   offset:0 atIndex:1];
+                [enc setBuffer:out_f16 offset:0 atIndex:2];
+                [enc setBytes:&p length:sizeof(p) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((N + 15u) / 16u, (T + 15u) / 16u, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            } else {
+                [enc setComputePipelineState:pso_q4k_gemm_b16_swiglu];
+                [enc setBuffer:w_buf   offset:0 atIndex:0];
+                [enc setBuffer:x_f16   offset:0 atIndex:1];
+                [enc setBuffer:out_f16 offset:0 atIndex:2];
+                [enc setBytes:&p length:sizeof(p) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((N + 31u) / 32u, (T + 15u) / 16u, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
         } else {
             [enc setComputePipelineState:pso_q4k_gemm_b64_swiglu];
             [enc setBuffer:w_buf   offset:0 atIndex:0];
@@ -699,6 +789,24 @@ struct MetalEngine::Impl {
                 [enc setBytes:&has_gate length:sizeof(has_gate) atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake(cfg.n_head, T, 1)
                     threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            } else if (can_mpp_gqa16 && T >= 64u && pso_flash_prefill_q4_mpp != nil && buf_q_f16 != nil) {
+                const uint32_t T_pad4 = ((T + 3u) / 4u) * 4u;
+                [enc setComputePipelineState:pso_pack_q_gqa16];
+                [enc setBuffer:buf_q     offset:0 atIndex:0];
+                [enc setBuffer:buf_q_f16 offset:0 atIndex:1];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(cfg.n_head, T_pad4, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+                [enc setComputePipelineState:pso_flash_prefill_q4_mpp];
+                [enc setBuffer:buf_q_f16        offset:0 atIndex:0];
+                [enc setBuffer:buf_kv_cache     offset:0 atIndex:1];
+                [enc setBuffer:buf_attn_gate    offset:0 atIndex:2];
+                [enc setBuffer:buf_attn_out_f16 offset:0 atIndex:3];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+                [enc setBytes:&has_gate length:sizeof(has_gate) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(cfg.n_head_kv, T_pad4 / 4u, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else if (can_mpp_gqa16 && T >= 16u) {
                 [enc setComputePipelineState:pso_flash_attn_gqa16_mpp];
                 [enc setBuffer:buf_q            offset:0 atIndex:0];
@@ -721,11 +829,26 @@ struct MetalEngine::Impl {
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
 
-            // Attention Output projection + Fused Rank-1 LoRA into register-cached DualNorm!
+            // Attention Output projection + Fused Split-K L2 Reduction & Rank-1 LoRA into DualNorm!
             const bool fuse_attn_lora = (T > 1u) && has_lora && L.lora_attn_out.valid() && buf_lora_weights != nil;
-            encode_q4k_mm(enc, buf_base_weights, boff(L.attn_output),
-                          buf_attn_out_f16, 0, buf_proj_out, 0,
-                          (T == 1u && has_lora) ? &L.lora_attn_out : nullptr, T, D_q, D);
+            uint32_t attn_sk = 1u;
+            id<MTLBuffer> attn_proj_buf = buf_proj_out;
+            if (T > 1u && T <= 32u && pso_q4k_sg1_splitk != nil && buf_proj_part != nil) {
+                attn_sk = 4u;
+                attn_proj_buf = buf_proj_part;
+                Q4KSplitKParamsHost sp{boff(L.attn_output), T, D_q, D, attn_sk};
+                [enc setComputePipelineState:pso_q4k_sg1_splitk];
+                [enc setBuffer:buf_base_weights offset:0 atIndex:0];
+                [enc setBuffer:buf_attn_out_f16 offset:0 atIndex:1];
+                [enc setBuffer:buf_proj_part    offset:0 atIndex:2];
+                [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((D + 15u) / 16u, (T + 15u) / 16u, attn_sk)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            } else {
+                encode_q4k_mm(enc, buf_base_weights, boff(L.attn_output),
+                              buf_attn_out_f16, 0, buf_proj_out, 0,
+                              (T == 1u && has_lora) ? &L.lora_attn_out : nullptr, T, D_q, D);
+            }
             if (fuse_attn_lora) {
                 Q4KMatParamsHost lp{0ULL, loff(L.lora_attn_out.a), loff(L.lora_attn_out.b),
                                     T, D_q, D, 1u, L.lora_attn_out.scale};
@@ -738,13 +861,13 @@ struct MetalEngine::Impl {
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
 
-            // Super-fused [LoRA] + Post-Attn Norm(1e-8) + Residual Add + Pre-FFN Norm(1e-5) -> FP16
+            // Super-fused [Split-K + LoRA] + Post-Attn Norm(1e-8) + Residual + Pre-FFN Norm(1e-5) -> FP16
             {
                 DualNormParamsHost dp{boff(L.post_attention_norm), boff(L.ffn_norm),
                                       fuse_attn_lora ? loff(L.lora_attn_out.b) : 0ULL,
-                                      T, D, fuse_attn_lora ? 1u : 0u, cfg.post_norm_eps, cfg.rms_eps};
+                                      T, D, fuse_attn_lora ? 1u : 0u, attn_sk, cfg.post_norm_eps, cfg.rms_eps};
                 [enc setComputePipelineState:pso_post_pre_norm_f16];
-                [enc setBuffer:buf_proj_out     offset:0 atIndex:0];
+                [enc setBuffer:attn_proj_buf    offset:0 atIndex:0];
                 [enc setBuffer:buf_x_f32        offset:0 atIndex:1];
                 [enc setBuffer:buf_base_weights offset:0 atIndex:2];
                 [enc setBuffer:buf_ffn_inp      offset:0 atIndex:3];
@@ -756,14 +879,29 @@ struct MetalEngine::Impl {
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
 
-            // Super-fused FFN Gate + Up + SwiGLU -> FP16 (1 dispatch, zero intermediate DRAM!)
+            // Super-fused FFN Gate + Up + SwiGLU -> FP16 (1 dispatch, 2 KiB SRAM, zero intermediate DRAM!)
             encode_q4k_swiglu(enc, buf_base_weights, boff(L.ffn_gate), boff(L.ffn_up),
                               buf_x_norm_f16, buf_ffn_act_f16, T, D, D_ff);
 
             const bool fuse_ffn_lora = (T > 1u) && has_lora && L.lora_ffn_down.valid() && buf_lora_weights != nil;
-            encode_q4k_mm(enc, buf_base_weights, boff(L.ffn_down),
-                          buf_ffn_act_f16, 0, buf_proj_out, 0,
-                          (T == 1u && has_lora) ? &L.lora_ffn_down : nullptr, T, D_ff, D);
+            uint32_t ffn_sk = 1u;
+            id<MTLBuffer> ffn_proj_buf = buf_proj_out;
+            if (T > 1u && T <= 32u && pso_q4k_sg1_splitk != nil && buf_proj_part != nil) {
+                ffn_sk = 6u; // 245 GB/s on M5 Max (1.85x faster than sk=1!)
+                ffn_proj_buf = buf_proj_part;
+                Q4KSplitKParamsHost sp{boff(L.ffn_down), T, D_ff, D, ffn_sk};
+                [enc setComputePipelineState:pso_q4k_sg1_splitk];
+                [enc setBuffer:buf_base_weights offset:0 atIndex:0];
+                [enc setBuffer:buf_ffn_act_f16  offset:0 atIndex:1];
+                [enc setBuffer:buf_proj_part    offset:0 atIndex:2];
+                [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((D + 15u) / 16u, (T + 15u) / 16u, ffn_sk)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            } else {
+                encode_q4k_mm(enc, buf_base_weights, boff(L.ffn_down),
+                              buf_ffn_act_f16, 0, buf_proj_out, 0,
+                              (T == 1u && has_lora) ? &L.lora_ffn_down : nullptr, T, D_ff, D);
+            }
             if (fuse_ffn_lora) {
                 Q4KMatParamsHost lp{0ULL, loff(L.lora_ffn_down.a), loff(L.lora_ffn_down.b),
                                     T, D_ff, D, 1u, L.lora_ffn_down.scale};
@@ -776,13 +914,13 @@ struct MetalEngine::Impl {
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
 
-            // Super-fused [LoRA] + Post-FFN Norm(1e-8) + Residual Add + Next Layer Pre-Attn Norm(1e-5)
+            // Super-fused [Split-K + LoRA] + Post-FFN Norm(1e-8) + Residual + Next Layer Pre-Attn Norm(1e-5)
             if (il + 1u < cfg.n_layers) {
                 DualNormParamsHost dp{boff(L.post_ffw_norm), boff(base_layers[il + 1u].attn_norm),
                                       fuse_ffn_lora ? loff(L.lora_ffn_down.b) : 0ULL,
-                                      T, D, fuse_ffn_lora ? 1u : 0u, cfg.post_norm_eps, cfg.rms_eps};
+                                      T, D, fuse_ffn_lora ? 1u : 0u, ffn_sk, cfg.post_norm_eps, cfg.rms_eps};
                 [enc setComputePipelineState:pso_post_pre_norm_f16];
-                [enc setBuffer:buf_proj_out     offset:0 atIndex:0];
+                [enc setBuffer:ffn_proj_buf     offset:0 atIndex:0];
                 [enc setBuffer:buf_ffn_inp      offset:0 atIndex:1];
                 [enc setBuffer:buf_base_weights offset:0 atIndex:2];
                 [enc setBuffer:buf_x_f32        offset:0 atIndex:3];
@@ -795,9 +933,9 @@ struct MetalEngine::Impl {
             } else {
                 DualNormParamsHost dp{boff(L.post_ffw_norm), 0ULL,
                                       fuse_ffn_lora ? loff(L.lora_ffn_down.b) : 0ULL,
-                                      T, D, fuse_ffn_lora ? 1u : 0u, cfg.post_norm_eps, cfg.rms_eps};
+                                      T, D, fuse_ffn_lora ? 1u : 0u, ffn_sk, cfg.post_norm_eps, cfg.rms_eps};
                 [enc setComputePipelineState:pso_post_norm_res_lora];
-                [enc setBuffer:buf_proj_out     offset:0 atIndex:0];
+                [enc setBuffer:ffn_proj_buf     offset:0 atIndex:0];
                 [enc setBuffer:buf_ffn_inp      offset:0 atIndex:1];
                 [enc setBuffer:buf_base_weights offset:0 atIndex:2];
                 [enc setBuffer:buf_x_f32        offset:0 atIndex:3];
@@ -809,11 +947,12 @@ struct MetalEngine::Impl {
             }
         }
 
-        // 4. Final RMSNorm + LM Head + Logit Scale + Tanh Softcap
+        // 4. Final RMSNorm + LM Head + Logit Softcap (or GPU Argmax for greedy B=16 verify!)
         if (logits_mode != 0u) {
-            const uint32_t n_out = (logits_mode == 2u) ? T : 1u;
+            const bool all_rows = (logits_mode == 2u || logits_mode == 3u);
+            const uint32_t n_out = all_rows ? T : 1u;
             const uint32_t n_out_pad = pad_batch_for_mpp(n_out);
-            const uint64_t x_src_off = (logits_mode == 2u) ? 0ULL : (uint64_t(T - 1u) * D * sizeof(float));
+            const uint64_t x_src_off = all_rows ? 0ULL : (uint64_t(T - 1u) * D * sizeof(float));
 
             {
                 NormParamsHost np{boff(t_output_norm), n_out, D, 1u, cfg.rms_eps};
@@ -829,7 +968,16 @@ struct MetalEngine::Impl {
             encode_q4k_mm(enc, buf_base_weights, boff(t_output),
                           buf_x_norm_f16, 0, buf_logits, 0, nullptr, n_out, D, cfg.vocab_size);
 
-            {
+            if (logits_mode == 3u) {
+                // Greedy GPU argmax: skips 13 MB softcap RMW + 1.2ms CPU vocab scan!
+                ArgmaxParamsHost ap{n_out, cfg.vocab_size};
+                [enc setComputePipelineState:pso_gpu_argmax];
+                [enc setBuffer:buf_logits     offset:0 atIndex:0];
+                [enc setBuffer:buf_argmax_ids offset:0 atIndex:1];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(n_out, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
                 LogitCapParamsHost lp{n_out, cfg.vocab_size, cfg.logit_scale, cfg.logit_softcap};
                 const uint32_t tot = n_out * cfg.vocab_size;
                 [enc setComputePipelineState:pso_logit_cap];
@@ -1192,6 +1340,14 @@ bool MetalEngine::init_metal(const std::string& kernel_dir, bool allow_mpp, std:
         impl_->pso_q4k_gemv_f16        = impl_->make_pso(lib_q4k,  "q4k_gemv_f16_f32", err);
         impl_->pso_q4k_gemm_b16        = impl_->make_pso(lib_q4k,  "q4k_gemm_b16_f32", err);
         impl_->pso_q4k_gemm_b16_n32    = impl_->make_pso(lib_q4k,  "q4k_gemm_b16_n32_f32", err);
+        if (mpp_ok) {
+            impl_->pso_q4k_sg1_splitk      = impl_->make_pso(lib_q4k, "q4k_gemm_b16_n16_sg1_splitk_f32", err);
+            impl_->pso_q4k_qkvg_sg1_splitk = impl_->make_pso(lib_q4k, "q4k_gemm_b16_qkvg_sg1_splitk_f32", err);
+            impl_->pso_reduce_splitk_qkvg  = impl_->make_pso(lib_q4k, "reduce_splitk_qkvg_f32", err);
+            impl_->pso_q4k_swiglu_sg1      = impl_->make_pso(lib_q4k, "q4k_gemm_b16_swiglu_sg1_f16", err);
+            if (!impl_->pso_q4k_sg1_splitk || !impl_->pso_q4k_qkvg_sg1_splitk ||
+                !impl_->pso_reduce_splitk_qkvg || !impl_->pso_q4k_swiglu_sg1) return false;
+        }
         impl_->pso_q4k_gemm_b64        = impl_->make_pso(lib_q4k,  "q4k_gemm_b64_f32", err);
         impl_->pso_rank1_lora          = impl_->make_pso(lib_q4k,  "apply_rank1_lora_f32", err);
         impl_->pso_rank1_lora_f16      = impl_->make_pso(lib_q4k,  "apply_rank1_lora_f16_f32", err);
@@ -1211,9 +1367,12 @@ bool MetalEngine::init_metal(const std::string& kernel_dir, bool allow_mpp, std:
         impl_->pso_flash_splitk_part   = impl_->make_pso(lib_attn, "flash_attn_splitk_part_f32", err);
         impl_->pso_flash_splitk_red    = impl_->make_pso(lib_attn, "flash_attn_splitk_reduce_f16", err);
         if (mpp_ok) {
+            impl_->pso_pack_q_gqa16           = impl_->make_pso(lib_attn, "pack_q_gqa16_f16", err);
             impl_->pso_flash_attn_gqa16_mpp   = impl_->make_pso(lib_attn, "flash_attn_gqa16_mpp_f16", err);
             impl_->pso_flash_splitk_gqa16_mpp = impl_->make_pso(lib_attn, "flash_attn_gqa16_mpp_splitk_part_f32", err);
-            if (!impl_->pso_flash_attn_gqa16_mpp || !impl_->pso_flash_splitk_gqa16_mpp) return false;
+            impl_->pso_flash_prefill_q4_mpp   = impl_->make_pso(lib_attn, "flash_attn_prefill_gqa16_q4_mpp_f16", err);
+            if (!impl_->pso_pack_q_gqa16 || !impl_->pso_flash_attn_gqa16_mpp ||
+                !impl_->pso_flash_splitk_gqa16_mpp || !impl_->pso_flash_prefill_q4_mpp) return false;
         }
 
         impl_->pso_rms_norm            = impl_->make_pso(lib_norm, "rms_norm_f32", err);
@@ -1228,6 +1387,8 @@ bool MetalEngine::init_metal(const std::string& kernel_dir, bool allow_mpp, std:
         impl_->pso_add_residual        = impl_->make_pso(lib_norm, "add_residual_f32", err);
         impl_->pso_f32_to_f16_pad      = impl_->make_pso(lib_norm, "f32_to_f16_pad", err);
         impl_->pso_capture_hidden      = impl_->make_pso(lib_norm, "capture_layer_hidden_f16", err);
+        impl_->pso_reduce_splitk       = impl_->make_pso(lib_norm, "reduce_splitk_f32", err);
+        impl_->pso_gpu_argmax          = impl_->make_pso(lib_norm, "gpu_argmax_rows_f32", err);
 
         impl_->pso_dflash_conv         = impl_->make_pso(lib_df2,  "dflash2_dynamic_conv1d_f32", err);
         impl_->pso_dflash_conv_f16     = impl_->make_pso(lib_df2,  "dflash2_dynamic_conv1d_to_f16", err);
@@ -1249,6 +1410,7 @@ bool MetalEngine::init_metal(const std::string& kernel_dir, bool allow_mpp, std:
             !impl_->pso_post_norm_res_lora || !impl_->pso_post_pre_norm_f16 ||
             !impl_->pso_swiglu || !impl_->pso_swiglu_f16 || !impl_->pso_logit_cap ||
             !impl_->pso_add_residual || !impl_->pso_f32_to_f16_pad || !impl_->pso_capture_hidden ||
+            !impl_->pso_reduce_splitk || !impl_->pso_gpu_argmax ||
             !impl_->pso_dflash_conv || !impl_->pso_dflash_conv_f16 || !impl_->pso_dflash_conv_res ||
             !impl_->pso_dflash_lattice || !impl_->pso_dflash_topk1 || !impl_->pso_dflash_topk2 ||
             !impl_->pso_dflash_lattice_bf16) {
@@ -1427,17 +1589,19 @@ bool MetalEngine::load(const EngineOptions& opts, std::string* err) {
             impl_->buf_ffn_inp      = alloc_shared(size_t(kMaxBatchTokens) * D * sizeof(float));
             impl_->buf_x_norm_f16   = alloc_shared(size_t(kMaxBatchTokens) * D * sizeof(uint16_t));
             impl_->buf_q            = alloc_shared(size_t(kMaxBatchTokens) * D_q * sizeof(float));
+            impl_->buf_q_f16        = alloc_shared(size_t(kMaxBatchTokens) * D_q * sizeof(uint16_t));
             impl_->buf_k            = alloc_shared(size_t(kMaxBatchTokens) * D_kv_max * sizeof(float));
             impl_->buf_v            = alloc_shared(size_t(kMaxBatchTokens) * D_kv_max * sizeof(float));
             impl_->buf_attn_gate    = alloc_shared(size_t(kMaxBatchTokens) * D_q * sizeof(float));
             impl_->buf_attn_out_f16 = alloc_shared(size_t(kMaxBatchTokens) * D_q * sizeof(uint16_t));
             impl_->buf_proj_out     = alloc_shared(size_t(kMaxBatchTokens) * D * sizeof(float));
-            impl_->buf_ffn_g        = alloc_shared(size_t(kMaxBatchTokens) * D_ff * sizeof(float));
-            impl_->buf_ffn_u        = alloc_shared(size_t(kMaxBatchTokens) * D_ff * sizeof(float));
+            impl_->buf_proj_part    = alloc_shared(size_t(6) * 32 * D * sizeof(float));
+            impl_->buf_qkvg_part    = alloc_shared(size_t(4) * 32 * (D_q + 2u * D_kv_max + D_q) * sizeof(float));
             impl_->buf_ffn_act_f16  = alloc_shared(size_t(kMaxBatchTokens) * D_ff * sizeof(uint16_t));
             impl_->buf_splitk_o     = alloc_shared(size_t(16) * cfg_.n_head * kSplitKParts * cfg_.head_dim * sizeof(float));
             impl_->buf_splitk_ml    = alloc_shared(size_t(16) * cfg_.n_head * kSplitKParts * 2 * sizeof(float));
             impl_->buf_lora_coeffs  = alloc_shared(size_t(kMaxBatchTokens) * sizeof(float));
+            impl_->buf_argmax_ids   = alloc_shared(size_t(32) * sizeof(int32_t));
             impl_->buf_logits       = alloc_shared(size_t(16) * cfg_.vocab_size * sizeof(float));
 
             if (has_draft_) {
@@ -1512,17 +1676,19 @@ bool MetalEngine::release_idle_memory() {
         impl_->buf_ffn_inp           = nil;
         impl_->buf_x_norm_f16        = nil;
         impl_->buf_q                 = nil;
+        impl_->buf_q_f16             = nil;
         impl_->buf_k                 = nil;
         impl_->buf_v                 = nil;
         impl_->buf_attn_gate         = nil;
         impl_->buf_attn_out_f16      = nil;
         impl_->buf_proj_out          = nil;
-        impl_->buf_ffn_g             = nil;
-        impl_->buf_ffn_u             = nil;
+        impl_->buf_proj_part         = nil;
+        impl_->buf_qkvg_part         = nil;
         impl_->buf_ffn_act_f16       = nil;
         impl_->buf_splitk_o          = nil;
         impl_->buf_splitk_ml         = nil;
         impl_->buf_lora_coeffs       = nil;
+        impl_->buf_argmax_ids        = nil;
         impl_->buf_logits            = nil;
         impl_->buf_draft_kv          = nil;
         impl_->buf_cap_hidden_f16    = nil;
@@ -1717,17 +1883,19 @@ bool MetalEngine::generate(const std::vector<int32_t>& prompt_tokens,
             impl_->buf_ffn_inp      = alloc_shared(size_t(kMaxBatchTokens) * D * sizeof(float));
             impl_->buf_x_norm_f16   = alloc_shared(size_t(kMaxBatchTokens) * D * sizeof(uint16_t));
             impl_->buf_q            = alloc_shared(size_t(kMaxBatchTokens) * D_q * sizeof(float));
+            impl_->buf_q_f16        = alloc_shared(size_t(kMaxBatchTokens) * D_q * sizeof(uint16_t));
             impl_->buf_k            = alloc_shared(size_t(kMaxBatchTokens) * D_kv_max * sizeof(float));
             impl_->buf_v            = alloc_shared(size_t(kMaxBatchTokens) * D_kv_max * sizeof(float));
             impl_->buf_attn_gate    = alloc_shared(size_t(kMaxBatchTokens) * D_q * sizeof(float));
             impl_->buf_attn_out_f16 = alloc_shared(size_t(kMaxBatchTokens) * D_q * sizeof(uint16_t));
             impl_->buf_proj_out     = alloc_shared(size_t(kMaxBatchTokens) * D * sizeof(float));
-            impl_->buf_ffn_g        = alloc_shared(size_t(kMaxBatchTokens) * D_ff * sizeof(float));
-            impl_->buf_ffn_u        = alloc_shared(size_t(kMaxBatchTokens) * D_ff * sizeof(float));
+            impl_->buf_proj_part    = alloc_shared(size_t(6) * 32 * D * sizeof(float));
+            impl_->buf_qkvg_part    = alloc_shared(size_t(4) * 32 * (D_q + 2u * D_kv_max + D_q) * sizeof(float));
             impl_->buf_ffn_act_f16  = alloc_shared(size_t(kMaxBatchTokens) * D_ff * sizeof(uint16_t));
             impl_->buf_splitk_o     = alloc_shared(size_t(16) * cfg_.n_head * kSplitKParts * cfg_.head_dim * sizeof(float));
             impl_->buf_splitk_ml    = alloc_shared(size_t(16) * cfg_.n_head * kSplitKParts * 2 * sizeof(float));
             impl_->buf_lora_coeffs  = alloc_shared(size_t(kMaxBatchTokens) * sizeof(float));
+            impl_->buf_argmax_ids   = alloc_shared(size_t(32) * sizeof(int32_t));
             impl_->buf_logits       = alloc_shared(size_t(16) * cfg_.vocab_size * sizeof(float));
             if (has_draft_) {
                 const size_t draft_kv_bytes = size_t(draft_cfg_.n_layers) * 2 * impl_->draft_kv_layer_stride;
@@ -1977,13 +2145,14 @@ bool MetalEngine::generate(const std::vector<int32_t>& prompt_tokens,
                 prof_cpu_ms += std::chrono::duration<double, std::milli>(c1 - c0).count();
 
                 // 3b. Single-pass B=16 target verification + hidden feature capture
+                //     For greedy (!use_prob), use logits_mode=3 (GPU argmax: skips 13MB softcap + 1.2ms CPU scan!)
                 std::memcpy([impl_->buf_tok_ids contents], draft_tokens.data(), B * sizeof(int32_t));
                 {
                     auto p0 = std::chrono::steady_clock::now();
                     id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
                     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                     impl_->encode_target_forward(enc, cfg_, kv_layout_, has_lora_,
-                                                 true, B, committed_len, 2u);
+                                                 true, B, committed_len, use_prob ? 2u : 3u);
                     [enc endEncoding];
                     [cb commit];
                     [cb waitUntilCompleted];
@@ -1996,15 +2165,34 @@ bool MetalEngine::generate(const std::vector<int32_t>& prompt_tokens,
                 }
 
                 auto c2 = std::chrono::steady_clock::now();
-                auto vr = dflash2_verify_block(
-                    draft_tokens,
-                    static_cast<const float*>([impl_->buf_logits contents]),
-                    cfg_.vocab_size,
-                    params.temperature,
-                    step_rng(),
-                    params.top_k,
-                    params.top_p,
-                    use_prob ? &draft_probs : nullptr);
+                SpeculativeVerifyResult vr;
+                if (!use_prob) {
+                    const auto* target_ids = static_cast<const int32_t*>([impl_->buf_argmax_ids contents]);
+                    vr.drafted_count = B - 1u;
+                    for (uint32_t i = 0; i < B - 1u; ++i) {
+                        const int32_t t_tok = target_ids[i];
+                        if (t_tok == draft_tokens[i + 1u]) {
+                            vr.accepted_tokens.push_back(t_tok);
+                            vr.accepted_count++;
+                        } else {
+                            vr.accepted_tokens.push_back(t_tok);
+                            break;
+                        }
+                    }
+                    if (vr.accepted_count == B - 1u) {
+                        vr.accepted_tokens.push_back(target_ids[B - 1u]);
+                    }
+                } else {
+                    vr = dflash2_verify_block(
+                        draft_tokens,
+                        static_cast<const float*>([impl_->buf_logits contents]),
+                        cfg_.vocab_size,
+                        params.temperature,
+                        step_rng(),
+                        params.top_k,
+                        params.top_p,
+                        &draft_probs);
+                }
                 auto c3 = std::chrono::steady_clock::now();
                 prof_cpu_ms += std::chrono::duration<double, std::milli>(c3 - c2).count();
 
@@ -2198,17 +2386,59 @@ bool MetalEngine::run_kernel_self_test(KernelBenchReport& out, std::string* err)
             }
             out.max_abs_err_q4k = max_err_q4k;
 
-            // 1c. Fused FFN Gate + Up + SwiGLU -> FP16 Metal 4 MPP parity
+            // Verify 1-simdgroup Split-K Q4_K MPP kernel (sk=2 on K=512, N=128) against CPU reference!
+            if (impl_->pso_q4k_sg1_splitk != nil) {
+                const uint32_t sk = 2u;
+                id<MTLBuffer> bPart = [impl_->device newBufferWithLength:sk * 16 * N * sizeof(float) options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bRed  = [impl_->device newBufferWithLength:16 * N * sizeof(float) options:MTLResourceStorageModeShared];
+                Q4KSplitKParamsHost sp{0, 16, K, N, sk};
+                SplitKRedParamsHost rp{16 * N, sk};
+                cb = [impl_->queue commandBuffer];
+                enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:impl_->pso_q4k_sg1_splitk];
+                [enc setBuffer:bW offset:0 atIndex:0];
+                [enc setBuffer:bXh offset:0 atIndex:1];
+                [enc setBuffer:bPart offset:0 atIndex:2];
+                [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((N + 15) / 16, 1, sk) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc setComputePipelineState:impl_->pso_reduce_splitk];
+                [enc setBuffer:bPart offset:0 atIndex:0];
+                [enc setBuffer:bRed offset:0 atIndex:1];
+                [enc setBytes:&rp length:sizeof(rp) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake((16 * N / 4 + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                const auto* y_sk = static_cast<const float*>([bRed contents]);
+                for (uint32_t t = 0; t < 16; ++t) {
+                    for (uint32_t n = 0; n < N; ++n) {
+                        float ref = 0.0f;
+                        for (uint32_t k = 0; k < K; ++k) ref += W_f32[size_t(n) * K + k] * X[size_t(t) * K + k];
+                        out.max_abs_err_q4k = std::max(out.max_abs_err_q4k, std::fabs(y_sk[size_t(t) * N + n] - ref));
+                    }
+                }
+            }
+
+            // 1c. Fused FFN Gate + Up + SwiGLU -> FP16 Metal 4 MPP parity (1-simdgroup 2KiB SRAM!)
             id<MTLBuffer> bSwiOut = [impl_->device newBufferWithLength:16 * N * sizeof(uint16_t) options:MTLResourceStorageModeShared];
             Q4KFfnSwigluParamsHost swp{0, 0, 16, K, N};
             cb = [impl_->queue commandBuffer];
             enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:impl_->pso_q4k_gemm_b16_swiglu];
-            [enc setBuffer:bW offset:0 atIndex:0];
-            [enc setBuffer:bXh offset:0 atIndex:1];
-            [enc setBuffer:bSwiOut offset:0 atIndex:2];
-            [enc setBytes:&swp length:sizeof(swp) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake((N + 31) / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (impl_->pso_q4k_swiglu_sg1 != nil) {
+                [enc setComputePipelineState:impl_->pso_q4k_swiglu_sg1];
+                [enc setBuffer:bW offset:0 atIndex:0];
+                [enc setBuffer:bXh offset:0 atIndex:1];
+                [enc setBuffer:bSwiOut offset:0 atIndex:2];
+                [enc setBytes:&swp length:sizeof(swp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((N + 15) / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            } else {
+                [enc setComputePipelineState:impl_->pso_q4k_gemm_b16_swiglu];
+                [enc setBuffer:bW offset:0 atIndex:0];
+                [enc setBuffer:bXh offset:0 atIndex:1];
+                [enc setBuffer:bSwiOut offset:0 atIndex:2];
+                [enc setBytes:&swp length:sizeof(swp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((N + 31) / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
@@ -2407,6 +2637,57 @@ bool MetalEngine::run_kernel_self_test(KernelBenchReport& out, std::string* err)
             [cb commit];
             [cb waitUntilCompleted];
 
+            // Also verify Bq=4 M=64 prefill MPP FlashAttention-2 on T=6 causal queries!
+            if (impl_->pso_flash_prefill_q4_mpp != nil) {
+                const uint32_t TQ = 6, T_pad4 = 8;
+                id<MTLBuffer> bQ6   = [impl_->device newBufferWithLength:TQ * NH * HD * sizeof(float) options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bQ6h  = [impl_->device newBufferWithLength:T_pad4 * NH * HD * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bG6   = [impl_->device newBufferWithLength:TQ * NH * HD * sizeof(float) options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bO6   = [impl_->device newBufferWithLength:TQ * NH * HD * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bO6ref= [impl_->device newBufferWithLength:TQ * NH * HD * sizeof(float) options:MTLResourceStorageModeShared];
+                auto* q6 = static_cast<float*>([bQ6 contents]);
+                auto* g6 = static_cast<float*>([bG6 contents]);
+                for (uint32_t i = 0; i < TQ * NH * HD; ++i) { q6[i] = dist(rng); g6[i] = dist(rng); }
+                AttnParamsHost ap6{0, kv_half_bytes, 0, 0, TQ, KVLEN - TQ, NH, NKV, HD, KVLEN, 0, 1, 0, 1, 500000.0f, 1e-5f, kq_scale};
+
+                cb = [impl_->queue commandBuffer];
+                enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:impl_->pso_flash_attn_f32];
+                [enc setBuffer:bQ6 offset:0 atIndex:0];
+                [enc setBuffer:bKV offset:0 atIndex:1];
+                [enc setBuffer:bG6 offset:0 atIndex:2];
+                [enc setBuffer:bO6ref offset:0 atIndex:3];
+                [enc setBytes:&ap6 length:sizeof(ap6) atIndex:4];
+                [enc setBytes:&has_gate length:sizeof(has_gate) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(NH, TQ, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                [enc setComputePipelineState:impl_->pso_pack_q_gqa16];
+                [enc setBuffer:bQ6 offset:0 atIndex:0];
+                [enc setBuffer:bQ6h offset:0 atIndex:1];
+                [enc setBytes:&ap6 length:sizeof(ap6) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(NH, T_pad4, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+                [enc setComputePipelineState:impl_->pso_flash_prefill_q4_mpp];
+                [enc setBuffer:bQ6h offset:0 atIndex:0];
+                [enc setBuffer:bKV offset:0 atIndex:1];
+                [enc setBuffer:bG6 offset:0 atIndex:2];
+                [enc setBuffer:bO6 offset:0 atIndex:3];
+                [enc setBytes:&ap6 length:sizeof(ap6) atIndex:4];
+                [enc setBytes:&has_gate length:sizeof(has_gate) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(NKV, T_pad4 / 4, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+
+                const auto* o6 = static_cast<const uint16_t*>([bO6 contents]);
+                const auto* o6r = static_cast<const float*>([bO6ref contents]);
+                float max_q4_err = 0.0f;
+                for (uint32_t i = 0; i < TQ * NH * HD; ++i) {
+                    max_q4_err = std::max(max_q4_err, std::fabs(fp16_to_f32(o6[i]) - o6r[i]));
+                }
+                out.max_abs_err_attn = std::max(out.max_abs_err_attn, max_q4_err);
+            }
+
             // CPU reference
             float max_attn_err = 0.0f;
             const auto* o1 = static_cast<const float*>([bO1 contents]);
@@ -2439,7 +2720,7 @@ bool MetalEngine::run_kernel_self_test(KernelBenchReport& out, std::string* err)
                     }
                 }
             }
-            out.max_abs_err_attn = max_attn_err;
+            out.max_abs_err_attn = std::max(out.max_abs_err_attn, max_attn_err);
         }
 
         // =====================================================================

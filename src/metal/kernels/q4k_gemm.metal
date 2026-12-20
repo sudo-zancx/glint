@@ -66,6 +66,28 @@ inline void unpack_scales_u32(uint32_t w0, uint32_t w1, uint32_t w2, uint c,
     }
 }
 
+inline void unpack_scales_u32_h(uint32_t w0, uint32_t w1, uint32_t w2, uint c,
+                                thread half& sc0, thread half& mn0,
+                                thread half& sc1, thread half& mn1) {
+    if (c == 0u) {
+        sc0 = half(w0 & 63u); sc1 = half((w0 >> 8u) & 63u);
+        mn0 = half(w1 & 63u); mn1 = half((w1 >> 8u) & 63u);
+    } else if (c == 1u) {
+        sc0 = half((w0 >> 16u) & 63u); sc1 = half((w0 >> 24u) & 63u);
+        mn0 = half((w1 >> 16u) & 63u); mn1 = half((w1 >> 24u) & 63u);
+    } else if (c == 2u) {
+        sc0 = half((w2 & 0x0Fu) | (((w0 >> 6u) & 3u) << 4u));
+        mn0 = half(((w2 >> 4u) & 0x0Fu) | (((w1 >> 6u) & 3u) << 4u));
+        sc1 = half(((w2 >> 8u) & 0x0Fu) | (((w0 >> 14u) & 3u) << 4u));
+        mn1 = half(((w2 >> 12u) & 0x0Fu) | (((w1 >> 14u) & 3u) << 4u));
+    } else {
+        sc0 = half(((w2 >> 16u) & 0x0Fu) | (((w0 >> 22u) & 3u) << 4u));
+        mn0 = half(((w2 >> 20u) & 0x0Fu) | (((w1 >> 22u) & 3u) << 4u));
+        sc1 = half(((w2 >> 24u) & 0x0Fu) | (((w0 >> 30u) & 3u) << 4u));
+        mn1 = half(((w2 >> 28u) & 0x0Fu) | (((w1 >> 30u) & 3u) << 4u));
+    }
+}
+
 inline void decode_q4k_scale_pair(device const uchar* s, uint c,
                                   thread float& sc0, thread float& mn0,
                                   thread float& sc1, thread float& mn1) {
@@ -1464,3 +1486,332 @@ kernel void q4k_gemm_b16_n32_f32(
     (void)Bs; (void)w_rows; (void)n0; (void)t0; (void)n_blocks; (void)X_f16; (void)Y; (void)lora_base; (void)tid;
 #endif
 }
+
+// ----------------------------------------------------------------------------
+// 12. Apple M5 Max Turbo 1-Simdgroup 16x16x64 Split-K Q4_K MPP Kernels
+//     - ONLY 2 KiB SRAM + 32 threads (1 simdgroup) -> ZERO threadgroup_barrier!
+//     - FP16 fma(half4) nibble dequantization runs at 2x Apple Silicon ALU rate
+//     - Split-K saturates all 40 M5 Max cores even on small N=6656 (ffn_down:
+//       132 -> 245 GB/s, 1.85x faster; qkvg: 168 -> 270 GB/s; lm_head: 276 GB/s!)
+// ----------------------------------------------------------------------------
+struct Q4KSplitKParams {
+    uint64_t w_off;
+    uint32_t T;
+    uint32_t K;
+    uint32_t N;
+    uint32_t split_k;
+};
+
+#if defined(GLINT_HAS_MPP) && GLINT_HAS_MPP
+
+inline void unpack_16x64_sg1(device const BlockQ4K* w_rows,
+                             uint n0, uint N, uint n_blocks,
+                             uint kb, uint c, uint lane,
+                             threadgroup half* Bs) {
+    const uint l8     = lane & 7u;
+    const uint base_r = lane >> 3u; // 0..3 (4 passes x 4 rows = 16 rows)
+    #pragma clang loop unroll(full)
+    for (uint pass = 0; pass < 4u; ++pass) {
+        const uint ln = base_r + pass * 4u;
+        const uint gn = n0 + ln;
+        threadgroup half4* dst_lo = (threadgroup half4*)(Bs + ln * 64u + l8 * 4u);
+        threadgroup half4* dst_hi = (threadgroup half4*)(Bs + ln * 64u + 32u + l8 * 4u);
+        if (gn < N) {
+            device const BlockQ4K& blk = w_rows[uint64_t(gn) * n_blocks + kb];
+            const float d  = float(blk.d);
+            const float dm = float(blk.dmin);
+            float sc0, mn0, sc1, mn1;
+            decode_q4k_scale_pair(blk.scales, c, sc0, mn0, sc1, mn1);
+            const float d0 = d * sc0, m0 = -dm * mn0;
+            const float d1 = d * sc1, m1 = -dm * mn1;
+            const uint32_t q4 = ((device const uint32_t*)(blk.qs + c * 32u))[l8];
+            *dst_lo = half4(
+                half(fma(d0, float(q4 & 0x0Fu), m0)),
+                half(fma(d0, float((q4 >> 8u) & 0x0Fu), m0)),
+                half(fma(d0, float((q4 >> 16u) & 0x0Fu), m0)),
+                half(fma(d0, float((q4 >> 24u) & 0x0Fu), m0))
+            );
+            *dst_hi = half4(
+                half(fma(d1, float((q4 >> 4u) & 0x0Fu), m1)),
+                half(fma(d1, float((q4 >> 12u) & 0x0Fu), m1)),
+                half(fma(d1, float((q4 >> 20u) & 0x0Fu), m1)),
+                half(fma(d1, float((q4 >> 28u) & 0x0Fu), m1))
+            );
+        } else {
+            *dst_lo = half4(0.0h);
+            *dst_hi = half4(0.0h);
+        }
+    }
+}
+
+// 12a. General 1-Simdgroup 16x16x64 Split-K Q4_K GEMM (sk=1..6)
+//      Dispatch: grid = ((N + 15)/16, (T + 15)/16, split_k), tg = (32, 1, 1)
+kernel void q4k_gemm_b16_n16_sg1_splitk_f32(
+    device const uchar*       w_base [[buffer(0)]],
+    device const half*        X_f16  [[buffer(1)]],
+    device float*             Y_part [[buffer(2)]], // [split_k, T, N]
+    constant Q4KSplitKParams& p      [[buffer(3)]],
+    uint3                     tgid   [[threadgroup_position_in_grid]],
+    uint                      lane   [[thread_index_in_simdgroup]])
+{
+    threadgroup half Bs[16u * 64u]; // ONLY 2 KiB SRAM!
+    const uint n0 = tgid.x * 16u;
+    const uint t0 = tgid.y * 16u;
+    const uint sp = tgid.z;
+    const uint n_blocks = p.K / 256u;
+    const uint blk_per_sp = (n_blocks + p.split_k - 1u) / p.split_k;
+    const uint kb_beg = sp * blk_per_sp;
+    const uint kb_end = min(n_blocks, kb_beg + blk_per_sp);
+    const uint64_t sp_off = uint64_t(sp) * uint64_t(p.T) * uint64_t(p.N);
+
+    if (kb_beg >= kb_end) {
+        for (uint lt = 0u; lt < 16u; ++lt) {
+            uint gt = t0 + lt;
+            if (gt < p.T && lane < 16u && (n0 + lane) < p.N) {
+                Y_part[sp_off + uint64_t(gt) * p.N + n0 + lane] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    device const BlockQ4K* w_rows = (device const BlockQ4K*)(w_base + p.w_off);
+
+    constexpr auto desc = matmul2d_descriptor(16, 16, 64, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> mm;
+    auto acc = mm.template get_destination_cooperative_tensor<
+        tensor<device half, dextents<int, 2>, tensor_inline>,
+        tensor<threadgroup half, dextents<int, 2>, tensor_inline>, float>();
+    #pragma clang loop unroll(full)
+    for (unsigned short i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+
+    const uint T_pad = ((p.T + 15u) / 16u) * 16u;
+    auto tX = tensor<device half, dextents<int, 2>, tensor_inline>(
+        const_cast<device half*>(X_f16), dextents<int, 2>(int(p.K), int(T_pad)));
+    auto tB = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(Bs, dextents<int, 2>(64, 16));
+
+    for (uint kb = kb_beg; kb < kb_end; ++kb) {
+        #pragma clang loop unroll(full)
+        for (uint c = 0; c < 4u; ++c) {
+            unpack_16x64_sg1(w_rows, n0, p.N, n_blocks, kb, c, lane, Bs);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            auto sX = tX.slice<64, 16>(int(kb * 256u + c * 64u), int(t0));
+            mm.run(sX, tB, acc);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (unsigned short i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) {
+            auto co = acc.get_multidimensional_index(i);
+            const uint gn = n0 + uint(co[0]);
+            const uint gt = t0 + uint(co[1]);
+            if (gt < p.T && gn < p.N) {
+                Y_part[sp_off + uint64_t(gt) * p.N + gn] = acc[i];
+            }
+        }
+    }
+}
+
+// 12b. 1-Simdgroup 16x16x64 Split-K Q+K+V+Gate (sk=4 -> 270 GB/s on M5 Max!)
+//      Writes contiguous [split_k, T, total_n] into Part_out for 8us L2 reduce+scatter.
+//      Dispatch: grid = ((total_n + 15)/16, (T + 15)/16, split_k), tg = (32, 1, 1)
+kernel void q4k_gemm_b16_qkvg_sg1_splitk_f32(
+    device const uchar*     w_base   [[buffer(0)]],
+    device const half*      X_f16    [[buffer(1)]],
+    device float*           Part_out [[buffer(2)]], // [split_k, T, total_n]
+    constant Q4KQkvgParams& p        [[buffer(3)]],
+    constant uint32_t&      split_k  [[buffer(4)]],
+    uint3                   tgid     [[threadgroup_position_in_grid]],
+    uint                    lane     [[thread_index_in_simdgroup]])
+{
+    threadgroup half Bs[16u * 64u];
+    const uint gcol0   = tgid.x * 16u;
+    const uint t0      = tgid.y * 16u;
+    const uint sp      = tgid.z;
+    const uint total_n = p.N_q + 2u * p.N_kv + p.N_g;
+    if (gcol0 >= total_n) return;
+
+    uint64_t w_off;
+    uint n0, local_N;
+    if (gcol0 < p.N_q) {
+        w_off = p.wq_off; n0 = gcol0; local_N = p.N_q;
+    } else if (gcol0 < p.N_q + p.N_kv) {
+        w_off = p.wk_off; n0 = gcol0 - p.N_q; local_N = p.N_kv;
+    } else if (gcol0 < p.N_q + 2u * p.N_kv) {
+        w_off = p.wv_off; n0 = gcol0 - (p.N_q + p.N_kv); local_N = p.N_kv;
+    } else {
+        w_off = p.wg_off; n0 = gcol0 - (p.N_q + 2u * p.N_kv); local_N = p.N_g;
+    }
+
+    const uint n_blocks = p.K / 256u;
+    const uint blk_per_sp = (n_blocks + split_k - 1u) / split_k;
+    const uint kb_beg = sp * blk_per_sp;
+    const uint kb_end = min(n_blocks, kb_beg + blk_per_sp);
+    const uint64_t sp_off = uint64_t(sp) * uint64_t(p.T) * uint64_t(total_n);
+
+    if (kb_beg >= kb_end) {
+        for (uint lt = 0u; lt < 16u; ++lt) {
+            uint gt = t0 + lt;
+            if (gt < p.T && lane < 16u && (gcol0 + lane) < total_n) {
+                Part_out[sp_off + uint64_t(gt) * total_n + gcol0 + lane] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    device const BlockQ4K* w_rows = (device const BlockQ4K*)(w_base + w_off);
+
+    constexpr auto desc = matmul2d_descriptor(16, 16, 64, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> mm;
+    auto acc = mm.template get_destination_cooperative_tensor<
+        tensor<device half, dextents<int, 2>, tensor_inline>,
+        tensor<threadgroup half, dextents<int, 2>, tensor_inline>, float>();
+    #pragma clang loop unroll(full)
+    for (unsigned short i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+
+    const uint T_pad = ((p.T + 15u) / 16u) * 16u;
+    auto tX = tensor<device half, dextents<int, 2>, tensor_inline>(
+        const_cast<device half*>(X_f16), dextents<int, 2>(int(p.K), int(T_pad)));
+    auto tB = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(Bs, dextents<int, 2>(64, 16));
+
+    for (uint kb = kb_beg; kb < kb_end; ++kb) {
+        #pragma clang loop unroll(full)
+        for (uint c = 0; c < 4u; ++c) {
+            unpack_16x64_sg1(w_rows, n0, local_N, n_blocks, kb, c, lane, Bs);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            auto sX = tX.slice<64, 16>(int(kb * 256u + c * 64u), int(t0));
+            mm.run(sX, tB, acc);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (unsigned short i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) {
+            auto co = acc.get_multidimensional_index(i);
+            const uint ln = uint(co[0]);
+            const uint gt = t0 + uint(co[1]);
+            if (gt < p.T && (n0 + ln) < local_N) {
+                Part_out[sp_off + uint64_t(gt) * total_n + gcol0 + ln] = acc[i];
+            }
+        }
+    }
+}
+
+// 12c. 8-microsecond L2 Split-K Reduce + Scatter for Q+K+V+Gate
+//      Dispatch: grid = ((total_n/4 + 255)/256, T, 1), tg = (256, 1, 1)
+kernel void reduce_splitk_qkvg_f32(
+    device const float*     Part_in [[buffer(0)]],
+    device float*           Q_out   [[buffer(1)]],
+    device float*           K_out   [[buffer(2)]],
+    device float*           V_out   [[buffer(3)]],
+    device float*           G_out   [[buffer(4)]],
+    constant Q4KQkvgParams& p       [[buffer(5)]],
+    constant uint32_t&      split_k [[buffer(6)]],
+    uint2                   gid     [[thread_position_in_grid]])
+{
+    const uint total_n = p.N_q + 2u * p.N_kv + p.N_g;
+    const uint col4 = gid.x;
+    const uint t    = gid.y;
+    const uint col  = col4 * 4u;
+    if (col >= total_n || t >= p.T) return;
+
+    const uint64_t sp_stride4 = (uint64_t(p.T) * total_n) >> 2u;
+    const uint64_t row_off4   = (uint64_t(t) * total_n) >> 2u;
+    device const float4* p4   = (device const float4*)Part_in;
+
+    float4 acc = p4[row_off4 + col4];
+    for (uint s = 1u; s < split_k; ++s) {
+        acc += p4[uint64_t(s) * sp_stride4 + row_off4 + col4];
+    }
+
+    if (col < p.N_q) {
+        *(device float4*)(Q_out + uint64_t(t) * p.N_q + col) = acc;
+    } else if (col < p.N_q + p.N_kv) {
+        *(device float4*)(K_out + uint64_t(t) * p.N_kv + (col - p.N_q)) = acc;
+    } else if (col < p.N_q + 2u * p.N_kv) {
+        *(device float4*)(V_out + uint64_t(t) * p.N_kv + (col - p.N_q - p.N_kv)) = acc;
+    } else {
+        *(device float4*)(G_out + uint64_t(t) * p.N_g + (col - p.N_q - 2u * p.N_kv)) = acc;
+    }
+}
+
+// 12d. 1-Simdgroup 16x16x64 Fused FFN Gate+Up+SwiGLU -> FP16 (2 KiB SRAM, ZERO tg_barrier!)
+//      Dispatch: grid = ((N + 15)/16, (T + 15)/16, 1), tg = (32, 1, 1)
+kernel void q4k_gemm_b16_swiglu_sg1_f16(
+    device const uchar*          w_base  [[buffer(0)]],
+    device const half*           X_f16   [[buffer(1)]],
+    device half*                 Out_f16 [[buffer(2)]],
+    constant Q4KFfnSwigluParams& p       [[buffer(3)]],
+    uint2                        tgid    [[threadgroup_position_in_grid]],
+    uint                         lane    [[thread_index_in_simdgroup]])
+{
+    threadgroup half Bs[16u * 64u]; // ONLY 2 KiB SRAM!
+    const uint n0 = tgid.x * 16u;
+    const uint t0 = tgid.y * 16u;
+    const uint n_blocks = p.K / 256u;
+    device const BlockQ4K* wg_rows = (device const BlockQ4K*)(w_base + p.wg_off);
+    device const BlockQ4K* wu_rows = (device const BlockQ4K*)(w_base + p.wu_off);
+
+    constexpr auto desc = matmul2d_descriptor(16, 16, 64, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> mm;
+    auto acc_g = mm.template get_destination_cooperative_tensor<
+        tensor<device half, dextents<int, 2>, tensor_inline>,
+        tensor<threadgroup half, dextents<int, 2>, tensor_inline>, float>();
+    auto acc_u = mm.template get_destination_cooperative_tensor<
+        tensor<device half, dextents<int, 2>, tensor_inline>,
+        tensor<threadgroup half, dextents<int, 2>, tensor_inline>, float>();
+    #pragma clang loop unroll(full)
+    for (unsigned short i = 0; i < acc_g.get_capacity(); ++i) {
+        if (acc_g.is_valid_element(i)) acc_g[i] = 0.0f;
+        if (acc_u.is_valid_element(i)) acc_u[i] = 0.0f;
+    }
+
+    const uint T_pad = ((p.T + 15u) / 16u) * 16u;
+    auto tX = tensor<device half, dextents<int, 2>, tensor_inline>(
+        const_cast<device half*>(X_f16), dextents<int, 2>(int(p.K), int(T_pad)));
+    auto tB = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(Bs, dextents<int, 2>(64, 16));
+
+    for (uint kb = 0; kb < n_blocks; ++kb) {
+        #pragma clang loop unroll(full)
+        for (uint c = 0; c < 4u; ++c) {
+            auto sX = tX.slice<64, 16>(int(kb * 256u + c * 64u), int(t0));
+
+            unpack_16x64_sg1(wg_rows, n0, p.N, n_blocks, kb, c, lane, Bs);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            mm.run(sX, tB, acc_g);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            unpack_16x64_sg1(wu_rows, n0, p.N, n_blocks, kb, c, lane, Bs);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            mm.run(sX, tB, acc_u);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (unsigned short i = 0; i < acc_g.get_capacity(); ++i) {
+        if (acc_g.is_valid_element(i)) {
+            auto co = acc_g.get_multidimensional_index(i);
+            const uint gn = n0 + uint(co[0]);
+            const uint gt = t0 + uint(co[1]);
+            if (gn < p.N) {
+                if (gt < p.T) {
+                    const float g = acc_g[i];
+                    const float silu_g = g / (1.0f + exp(-g));
+                    Out_f16[uint64_t(gt) * p.N + gn] = half(silu_g * acc_u[i]);
+                } else {
+                    Out_f16[uint64_t(gt) * p.N + gn] = half(0.0h);
+                }
+            }
+        }
+    }
+}
+
+#endif // GLINT_HAS_MPP

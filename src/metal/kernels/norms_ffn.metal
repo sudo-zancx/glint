@@ -272,6 +272,7 @@ struct DualNormParams {
     uint32_t T;
     uint32_t D;
     uint32_t has_lora;
+    uint32_t split_k;   // 1 = normal; >1 = fuse Split-K L2 reduction across [split_k, T, D]!
     float    eps_post;  // 1e-8
     float    eps_pre;   // 1e-5
 };
@@ -297,6 +298,7 @@ kernel void post_norm_res_and_prenorm_f16(
     }
 
     const uint n4 = p.D >> 2u;
+    const uint64_t sp_stride4 = uint64_t(p.T) * n4;
     device const float4* xt4 = (device const float4*)(X + uint64_t(t) * p.D);
     device const float4* rt4 = (device const float4*)(Residual + uint64_t(t) * p.D);
     device float4*       ot4 = (device float4*)(Out_res + uint64_t(t) * p.D);
@@ -305,6 +307,7 @@ kernel void post_norm_res_and_prenorm_f16(
     device const float4* wn4 = (device const float4*)(w_base + p.w_pre_off);
     const float lcoeff = p.has_lora ? lora_coeffs[t] : 0.0f;
     device const float4* lb4 = p.has_lora ? (device const float4*)(lora_base + p.lora_b_off) : nullptr;
+    const uint sk = max(p.split_k, 1u);
 
     threadgroup float sg[8];
     threadgroup float inv_post;
@@ -317,6 +320,7 @@ kernel void post_norm_res_and_prenorm_f16(
         uint cnt = 0u;
         for (uint i = tid; i < n4; i += 256u) {
             float4 v = xt4[i];
+            for (uint s = 1u; s < sk; ++s) v += xt4[uint64_t(s) * sp_stride4 + i];
             if (p.has_lora) v = fma(float4(lcoeff), lb4[i], v);
             reg[cnt++] = v;
             ss1 += dot(v, v);
@@ -356,6 +360,7 @@ kernel void post_norm_res_and_prenorm_f16(
     float ss1 = 0.0f;
     for (uint i = tid; i < n4; i += 256u) {
         float4 v = xt4[i];
+        for (uint s = 1u; s < sk; ++s) v += xt4[uint64_t(s) * sp_stride4 + i];
         if (p.has_lora) v = fma(float4(lcoeff), lb4[i], v);
         ss1 += dot(v, v);
     }
@@ -370,6 +375,7 @@ kernel void post_norm_res_and_prenorm_f16(
     float ss2 = 0.0f;
     for (uint i = tid; i < n4; i += 256u) {
         float4 v = xt4[i];
+        for (uint s = 1u; s < sk; ++s) v += xt4[uint64_t(s) * sp_stride4 + i];
         if (p.has_lora) v = fma(float4(lcoeff), lb4[i], v);
         float4 r = fma(v * sp, wp4[i], rt4[i]);
         ot4[i] = r;
@@ -389,8 +395,8 @@ kernel void post_norm_res_and_prenorm_f16(
 }
 
 // ----------------------------------------------------------------------------
-// 7. Fused [Optional Rank-1 LoRA] + Post-Norm(1e-8) + Residual Add -> F32
-//    Used on final layer 51 to avoid separate LoRA RMW pass.
+// 7. Fused [Split-K + Rank-1 LoRA] + Post-Norm(1e-8) + Residual Add -> F32
+//    Used on final layer 51 to avoid separate Split-K and LoRA RMW passes.
 // ----------------------------------------------------------------------------
 kernel void post_norm_res_lora_f32(
     device const float*      X           [[buffer(0)]],
@@ -405,12 +411,14 @@ kernel void post_norm_res_lora_f32(
 {
     if (t >= p.T) return;
     const uint n4 = p.D >> 2u;
+    const uint64_t sp_stride4 = uint64_t(p.T) * n4;
     device const float4* xt4 = (device const float4*)(X + uint64_t(t) * p.D);
     device const float4* rt4 = (device const float4*)(Residual + uint64_t(t) * p.D);
     device float4*       ot4 = (device float4*)(Out_res + uint64_t(t) * p.D);
     device const float4* wp4 = (device const float4*)(w_base + p.w_post_off);
     const float lcoeff = p.has_lora ? lora_coeffs[t] : 0.0f;
     device const float4* lb4 = p.has_lora ? (device const float4*)(lora_base + p.lora_b_off) : nullptr;
+    const uint sk = max(p.split_k, 1u);
 
     threadgroup float sg[8];
     threadgroup float inv_post;
@@ -420,6 +428,7 @@ kernel void post_norm_res_lora_f32(
     uint cnt = 0u;
     for (uint i = tid; i < n4; i += 256u) {
         float4 v = xt4[i];
+        for (uint s = 1u; s < sk; ++s) v += xt4[uint64_t(s) * sp_stride4 + i];
         if (p.has_lora) v = fma(float4(lcoeff), lb4[i], v);
         if (cnt < 7u) reg[cnt++] = v;
         ss1 += dot(v, v);
@@ -434,7 +443,14 @@ kernel void post_norm_res_lora_f32(
     const float sp = inv_post;
     cnt = 0u;
     for (uint i = tid; i < n4; i += 256u) {
-        float4 v = (n4 <= 7u * 256u) ? reg[cnt++] : (p.has_lora ? fma(float4(lcoeff), lb4[i], xt4[i]) : xt4[i]);
+        float4 v;
+        if (n4 <= 7u * 256u) {
+            v = reg[cnt++];
+        } else {
+            v = xt4[i];
+            for (uint s = 1u; s < sk; ++s) v += xt4[uint64_t(s) * sp_stride4 + i];
+            if (p.has_lora) v = fma(float4(lcoeff), lb4[i], v);
+        }
         ot4[i] = fma(v * sp, wp4[i], rt4[i]);
     }
 }
@@ -483,5 +499,93 @@ kernel void rms_norm_f32_and_f16(
         float4 r = v * s * w4[i];
         o32[i] = r;
         o16[i] = half4(r);
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 9. Vectorized Split-K L2 Reduction: Out[idx] = sum_{s=0..split_k-1} Part[s * total + idx]
+//    Dispatch: grid = ((total/4 + 255) / 256, 1, 1), threadgroup = (256, 1, 1)
+// ----------------------------------------------------------------------------
+struct SplitKRedParams {
+    uint32_t total;   // T * N (multiple of 4)
+    uint32_t split_k;
+};
+
+kernel void reduce_splitk_f32(
+    device const float*      Part [[buffer(0)]],
+    device float*            Out  [[buffer(1)]],
+    constant SplitKRedParams& p   [[buffer(2)]],
+    uint                     gid  [[thread_position_in_grid]])
+{
+    const uint n4 = p.total >> 2u;
+    if (gid >= n4) return;
+    device const float4* p4 = (device const float4*)Part;
+    device float4*       o4 = (device float4*)Out;
+    float4 acc = p4[gid];
+    for (uint s = 1u; s < p.split_k; ++s) {
+        acc += p4[uint64_t(s) * n4 + gid];
+    }
+    o4[gid] = acc;
+}
+
+// ----------------------------------------------------------------------------
+// 10. GPU Greedy Argmax Over Logit Rows (Replaces 13 MB softcap + 1.2ms CPU scan!)
+//     Because softcap(scale * x) = 20 * tanh(0.196116 * x / 20) is strictly
+//     monotone increasing, argmax(raw_logits) == argmax(softcapped_logits)!
+//     Dispatch: grid = (T, 1, 1), threadgroup = (256, 1, 1)
+// ----------------------------------------------------------------------------
+struct ArgmaxParams {
+    uint32_t T;
+    uint32_t V;
+};
+
+kernel void gpu_argmax_rows_f32(
+    device const float*    Logits [[buffer(0)]],
+    device int32_t*        OutIds [[buffer(1)]],
+    constant ArgmaxParams& p      [[buffer(2)]],
+    uint                   t      [[threadgroup_position_in_grid]],
+    uint                   tid    [[thread_index_in_threadgroup]])
+{
+    if (t >= p.T) return;
+    device const float* row = Logits + uint64_t(t) * p.V;
+
+    float   best_v = -INFINITY;
+    int32_t best_i = 0;
+    for (uint v = tid; v < p.V; v += 256u) {
+        float val = row[v];
+        if (val > best_v) {
+            best_v = val;
+            best_i = int32_t(v);
+        }
+    }
+
+    // Intra-simdgroup argmax
+    for (uint off = 16u; off > 0u; off >>= 1u) {
+        float   ov = simd_shuffle_down(best_v, off);
+        int32_t oi = simd_shuffle_down(best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+
+    threadgroup float   sg_v[8];
+    threadgroup int32_t sg_i[8];
+    if ((tid & 31u) == 0u) {
+        sg_v[tid >> 5u] = best_v;
+        sg_i[tid >> 5u] = best_i;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        float   fv = sg_v[0];
+        int32_t fi = sg_i[0];
+        for (uint s = 1u; s < 8u; ++s) {
+            if (sg_v[s] > fv || (sg_v[s] == fv && sg_i[s] < fi)) {
+                fv = sg_v[s];
+                fi = sg_i[s];
+            }
+        }
+        OutIds[t] = fi;
     }
 }
