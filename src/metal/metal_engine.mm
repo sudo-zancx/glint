@@ -323,12 +323,37 @@ struct MetalEngine::Impl {
     std::unordered_map<std::string, SavedSlot> saved_slots;
     uint64_t                                   slot_tick = 0;
 
-    static std::string hash_session_prefix(const std::vector<int32_t>& toks) {
+    static std::string hash_session_prefix(const std::vector<int32_t>& toks, int32_t eot_id = 200008) {
         uint64_t h = 14695981039346656037ULL;
-        const size_t n = std::min<size_t>(toks.size(), 96);
-        for (size_t i = 0; i < n; ++i) {
-            h ^= static_cast<uint64_t>(static_cast<uint32_t>(toks[i]));
-            h *= 1099511628211ULL;
+        auto mix_range = [&](size_t start, size_t count) {
+            const size_t end = std::min(toks.size(), start + count);
+            for (size_t i = start; i < end; ++i) {
+                h ^= static_cast<uint64_t>(static_cast<uint32_t>(toks[i]));
+                h *= 1099511628211ULL;
+            }
+        };
+        // Mix initial system header + the first post-<|eot|> turn(s) so concurrent agents
+        // sharing an identical multi-thousand-token system prompt get distinct stable keys!
+        mix_range(0, 64);
+        size_t first_eot = toks.size();
+        for (size_t i = 1; i < toks.size(); ++i) {
+            if (toks[i] == eot_id) { first_eot = i; break; }
+        }
+        if (first_eot < toks.size()) {
+            h ^= 0x9e3779b97f4a7c15ULL;
+            mix_range(first_eot, 256);
+            // If message 1 is a short developer/workspace prompt, also mix message 2's opening tokens
+            const size_t search_end = std::min(toks.size(), first_eot + 4096);
+            for (size_t i = first_eot + 1; i < search_end; ++i) {
+                if (toks[i] == eot_id) {
+                    h ^= 0x517cc1b727220a95ULL;
+                    mix_range(i, 128);
+                    break;
+                }
+            }
+        } else {
+            mix_range(64, 64);
+            if (toks.size() > 256) mix_range(toks.size() / 2, 128);
         }
         char buf[32];
         std::snprintf(buf, sizeof(buf), "slot_%016llx", static_cast<unsigned long long>(h));
@@ -1721,7 +1746,7 @@ bool MetalEngine::release_idle_memory() {
 
     // 1. Save active session to NVMe (.glkv/.gldk) before releasing KV cache so resume is <150ms!
     if (!opts_.slot_cache_dir.empty() && impl_->cached_tokens.size() >= 512u && impl_->buf_kv_cache != nil) {
-        std::string cur_key = Impl::hash_session_prefix(impl_->cached_tokens);
+        std::string cur_key = Impl::hash_session_prefix(impl_->cached_tokens, tokenizer_.eot_id());
         std::error_code ec;
         std::filesystem::create_directories(opts_.slot_cache_dir, ec);
         const std::string spath = opts_.slot_cache_dir + "/" + cur_key + ".glkv";
@@ -2003,6 +2028,41 @@ bool MetalEngine::generate(const std::vector<int32_t>& prompt_tokens,
         uint32_t lcp = Impl::compute_safe_lcp(impl_->cached_tokens, prompt_tokens, cfg_.sliding_window);
 
         if (!opts_.slot_cache_dir.empty()) {
+            constexpr size_t kMaxSavedSlots = 12u;
+            auto save_live_slot = [&](const std::string& keep_key) {
+                if (impl_->cached_tokens.size() < 512u) return;
+                const std::string cur_key = Impl::hash_session_prefix(impl_->cached_tokens, tokenizer_.eot_id());
+                std::error_code ec;
+                std::filesystem::create_directories(opts_.slot_cache_dir, ec);
+                const std::string spath = opts_.slot_cache_dir + "/" + cur_key + ".glkv";
+                if (save_kv_slot_nvme(spath, kv_layout_, static_cast<uint32_t>(impl_->cached_tokens.size()),
+                                      [impl_->buf_kv_cache contents], nullptr)) {
+                    bool saved_dk = false;
+                    if (has_draft_ && impl_->draft_kv_synced && impl_->buf_draft_kv != nil) {
+                        std::ofstream dout(opts_.slot_cache_dir + "/" + cur_key + ".gldk", std::ios::binary | std::ios::trunc);
+                        if (dout) {
+                            dout.write(static_cast<const char*>([impl_->buf_draft_kv contents]),
+                                       static_cast<std::streamsize>([impl_->buf_draft_kv length]));
+                            saved_dk = dout.good();
+                        }
+                    }
+                    impl_->saved_slots[cur_key] = {cur_key, impl_->cached_tokens, saved_dk, ++impl_->slot_tick};
+                }
+                while (impl_->saved_slots.size() > kMaxSavedSlots) {
+                    auto oldest = impl_->saved_slots.end();
+                    for (auto it = impl_->saved_slots.begin(); it != impl_->saved_slots.end(); ++it) {
+                        if (it->first == keep_key || it->first == cur_key) continue;
+                        if (oldest == impl_->saved_slots.end() || it->second.lru_tick < oldest->second.lru_tick) {
+                            oldest = it;
+                        }
+                    }
+                    if (oldest == impl_->saved_slots.end()) break;
+                    std::filesystem::remove(opts_.slot_cache_dir + "/" + oldest->first + ".glkv", ec);
+                    std::filesystem::remove(opts_.slot_cache_dir + "/" + oldest->first + ".gldk", ec);
+                    impl_->saved_slots.erase(oldest);
+                }
+            };
+
             // Check if a paged-out NVMe session slot matches a much longer prefix than live GPU KV
             std::string best_slot;
             uint32_t best_saved_lcp = lcp;
@@ -2014,36 +2074,7 @@ bool MetalEngine::generate(const std::vector<int32_t>& prompt_tokens,
                 }
             }
             if (!best_slot.empty()) {
-                // Save current live GPU session to NVMe if substantial before swapping in best_slot
-                if (impl_->cached_tokens.size() >= 512u) {
-                    std::string cur_key = Impl::hash_session_prefix(impl_->cached_tokens);
-                    std::error_code ec;
-                    std::filesystem::create_directories(opts_.slot_cache_dir, ec);
-                    const std::string spath = opts_.slot_cache_dir + "/" + cur_key + ".glkv";
-                    if (save_kv_slot_nvme(spath, kv_layout_, static_cast<uint32_t>(impl_->cached_tokens.size()),
-                                          [impl_->buf_kv_cache contents], nullptr)) {
-                        bool saved_dk = false;
-                        if (has_draft_ && impl_->draft_kv_synced && impl_->buf_draft_kv != nil) {
-                            std::ofstream dout(opts_.slot_cache_dir + "/" + cur_key + ".gldk", std::ios::binary | std::ios::trunc);
-                            if (dout) {
-                                dout.write(static_cast<const char*>([impl_->buf_draft_kv contents]),
-                                           static_cast<std::streamsize>([impl_->buf_draft_kv length]));
-                                saved_dk = dout.good();
-                            }
-                        }
-                        impl_->saved_slots[cur_key] = {cur_key, impl_->cached_tokens, saved_dk, ++impl_->slot_tick};
-                    }
-                    // Evict oldest NVMe slot if > 6 slots saved
-                    while (impl_->saved_slots.size() > 6u) {
-                        auto oldest = impl_->saved_slots.begin();
-                        for (auto it = impl_->saved_slots.begin(); it != impl_->saved_slots.end(); ++it) {
-                            if (it->first != best_slot && it->second.lru_tick < oldest->second.lru_tick) oldest = it;
-                        }
-                        std::filesystem::remove(opts_.slot_cache_dir + "/" + oldest->first + ".glkv", ec);
-                        std::filesystem::remove(opts_.slot_cache_dir + "/" + oldest->first + ".gldk", ec);
-                        impl_->saved_slots.erase(oldest);
-                    }
-                }
+                save_live_slot(best_slot);
                 // Load matching NVMe slot straight into Unified Memory
                 uint32_t restored_len = 0;
                 const std::string lpath = opts_.slot_cache_dir + "/" + best_slot + ".glkv";
@@ -2063,25 +2094,9 @@ bool MetalEngine::generate(const std::vector<int32_t>& prompt_tokens,
                     slot.lru_tick = ++impl_->slot_tick;
                     lcp = Impl::compute_safe_lcp(impl_->cached_tokens, prompt_tokens, cfg_.sliding_window);
                 }
-            } else if (lcp < 256u && impl_->cached_tokens.size() >= 1024u) {
-                // Brand new session arriving: page out the current session cleanly so it can resume later!
-                std::string cur_key = Impl::hash_session_prefix(impl_->cached_tokens);
-                std::error_code ec;
-                std::filesystem::create_directories(opts_.slot_cache_dir, ec);
-                const std::string spath = opts_.slot_cache_dir + "/" + cur_key + ".glkv";
-                if (save_kv_slot_nvme(spath, kv_layout_, static_cast<uint32_t>(impl_->cached_tokens.size()),
-                                      [impl_->buf_kv_cache contents], nullptr)) {
-                    bool saved_dk = false;
-                    if (has_draft_ && impl_->draft_kv_synced && impl_->buf_draft_kv != nil) {
-                        std::ofstream dout(opts_.slot_cache_dir + "/" + cur_key + ".gldk", std::ios::binary | std::ios::trunc);
-                        if (dout) {
-                            dout.write(static_cast<const char*>([impl_->buf_draft_kv contents]),
-                                       static_cast<std::streamsize>([impl_->buf_draft_kv length]));
-                            saved_dk = dout.good();
-                        }
-                    }
-                    impl_->saved_slots[cur_key] = {cur_key, impl_->cached_tokens, saved_dk, ++impl_->slot_tick};
-                }
+            } else if ((impl_->cached_tokens.size() - lcp) >= 256u && impl_->cached_tokens.size() >= 512u) {
+                // Diverging session (even if sharing a long system prompt!): save outgoing agent's KV slot first!
+                save_live_slot("");
             }
         }
 
