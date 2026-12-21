@@ -1725,11 +1725,15 @@ PowerStatus MetalEngine::query_power_status() const {
     } else if (eco_mode_ == EcoMode::On) {
         ps.effective_duty_pct = std::clamp<uint32_t>(eco_duty_pct_, 10u, 100u);
     } else {
-        // EcoMode::Auto: adapt GPU duty cycle to live adapter wattage & battery level!
-        if (ps.on_ac && ps.adapter_watts >= 90) {
+        // EcoMode::Auto: adapt GPU duty cycle to live adapter wattage & battery level.
+        if (ps.on_ac && ps.adapter_watts >= 120) {
             ps.effective_duty_pct = 100u;
+        } else if (ps.on_ac && ps.adapter_watts >= 90) {
+            // 96W-100W USB-C PD chargers sit just below sustained full-tilt peak draw;
+            // hold 70% while recharging and 85% once >= 90% so overnight runs stay net-positive.
+            ps.effective_duty_pct = (ps.battery_pct >= 90) ? 85u : 70u;
         } else if (ps.on_ac && ps.adapter_watts >= 60) {
-            ps.effective_duty_pct = 65u;
+            ps.effective_duty_pct = 60u;
         } else if (ps.on_ac && ps.adapter_watts >= 40) {
             ps.effective_duty_pct = 45u;
         } else {

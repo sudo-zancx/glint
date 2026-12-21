@@ -899,9 +899,12 @@ void HttpServer::handle_client(int client_fd) {
     if (method == "GET" && path == "/stats") {
         const uint32_t ph = engine_.live_phase();
         const char* phase_str = (ph == 1u) ? "reading" : ((ph == 2u) ? "writing" : "idle");
+        const PowerStatus ps = engine_.query_power_status();
+        const char* eco_str = (engine_.eco_mode() == EcoMode::On) ? "on"
+                            : (engine_.eco_mode() == EcoMode::Auto) ? "auto" : "off";
         std::ostringstream js;
         js << std::fixed << std::setprecision(2)
-           << "{\"engine\":\"glint\",\"version\":\"0.5.0\",\"device\":\""
+           << "{\"engine\":\"glint\",\"version\":\"0.5.1\",\"device\":\""
            << json_escape(engine_.device_info().name)
            << "\",\"metal4_mpp\":" << (engine_.device_info().metal4_mpp_active ? "true" : "false")
            << ",\"resident\":" << (engine_.is_resident() ? "true" : "false")
@@ -921,7 +924,11 @@ void HttpServer::handle_client(int client_fd) {
            << ",\"spec_accept_rate\":" << engine_.spec_accept_rate()
            << ",\"ram_slots_used\":" << engine_.ram_slots_used()
            << ",\"ram_slot_hits\":" << engine_.ram_slot_hits()
-           << ",\"nvme_slot_hits\":" << engine_.nvme_slot_hits() << "}";
+           << ",\"nvme_slot_hits\":" << engine_.nvme_slot_hits()
+           << ",\"eco_mode\":\"" << eco_str << "\""
+           << ",\"eco_duty_pct\":" << ps.effective_duty_pct
+           << ",\"adapter_watts\":" << ps.adapter_watts
+           << ",\"battery_pct\":" << ps.battery_pct << "}";
         send_json(client_fd, 200, js.str());
         ::close(client_fd);
         return;
