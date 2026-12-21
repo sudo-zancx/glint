@@ -59,4 +59,20 @@ bool load_kv_slot_nvme(const std::string& path,
                        void* kv_base_ptr,
                        std::string* err = nullptr);
 
+// Compact in-RAM hot slot snapshots for instant unified-memory multi-agent switching (zero SSD I/O).
+bool pack_kv_slot_ram(const KvCacheLayout& layout,
+                      uint32_t seq_len,
+                      const void* kv_base_ptr,
+                      std::vector<uint8_t>& out_buf);
+
+bool unpack_kv_slot_ram(const std::vector<uint8_t>& buf,
+                        const KvCacheLayout& layout,
+                        uint32_t& out_seq_len,
+                        void* kv_base_ptr,
+                        std::string* err = nullptr);
+
+bool write_ram_slot_to_nvme(const std::string& path,
+                            const std::vector<uint8_t>& buf,
+                            std::string* err = nullptr);
+
 } // namespace glint

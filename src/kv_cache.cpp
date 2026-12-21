@@ -120,4 +120,98 @@ bool load_kv_slot_nvme(const std::string& path,
     return true;
 }
 
+bool pack_kv_slot_ram(const KvCacheLayout& layout,
+                      uint32_t seq_len,
+                      const void* kv_base_ptr,
+                      std::vector<uint8_t>& out_buf) {
+    if (!kv_base_ptr || seq_len > layout.max_ctx) return false;
+    const auto* base = static_cast<const uint8_t*>(kv_base_ptr);
+
+    uint64_t payload = 0;
+    for (const auto& sl : layout.layers) {
+        const uint32_t active = std::min(seq_len, sl.capacity_toks);
+        payload += 2ull * active * sl.bytes_per_tok;
+    }
+
+    KvSlotHeader hdr;
+    hdr.n_layers    = static_cast<uint32_t>(layout.layers.size());
+    hdr.seq_len     = seq_len;
+    hdr.max_ctx     = layout.max_ctx;
+    hdr.swa_window  = layout.sliding_window;
+    hdr.payload_len = payload;
+
+    out_buf.resize(sizeof(KvSlotHeader) + static_cast<size_t>(payload));
+    uint8_t* dst = out_buf.data();
+    std::memcpy(dst, &hdr, sizeof(KvSlotHeader));
+    dst += sizeof(KvSlotHeader);
+
+    for (const auto& sl : layout.layers) {
+        const size_t active_bytes = static_cast<size_t>(std::min(seq_len, sl.capacity_toks)) * sl.bytes_per_tok;
+        if (active_bytes > 0) {
+            std::memcpy(dst, base + sl.k_offset, active_bytes);
+            dst += active_bytes;
+            std::memcpy(dst, base + sl.v_offset, active_bytes);
+            dst += active_bytes;
+        }
+    }
+    return true;
+}
+
+bool unpack_kv_slot_ram(const std::vector<uint8_t>& buf,
+                        const KvCacheLayout& layout,
+                        uint32_t& out_seq_len,
+                        void* kv_base_ptr,
+                        std::string* err) {
+    if (!kv_base_ptr || buf.size() < sizeof(KvSlotHeader)) {
+        if (err) *err = "RAM KV slot buffer too small";
+        return false;
+    }
+    KvSlotHeader hdr{};
+    std::memcpy(&hdr, buf.data(), sizeof(KvSlotHeader));
+    if (hdr.magic != 0x474C4B56 || hdr.version != 1) {
+        if (err) *err = "Invalid RAM KV slot header";
+        return false;
+    }
+    if (hdr.n_layers != layout.layers.size() || hdr.seq_len > layout.max_ctx) {
+        if (err) *err = "RAM KV slot dimensions incompatible with active layout";
+        return false;
+    }
+    if (buf.size() < sizeof(KvSlotHeader) + static_cast<size_t>(hdr.payload_len)) {
+        if (err) *err = "Truncated RAM KV slot buffer";
+        return false;
+    }
+
+    const uint8_t* src = buf.data() + sizeof(KvSlotHeader);
+    auto* base = static_cast<uint8_t*>(kv_base_ptr);
+    for (const auto& sl : layout.layers) {
+        const size_t active_bytes = static_cast<size_t>(std::min(hdr.seq_len, sl.capacity_toks)) * sl.bytes_per_tok;
+        if (active_bytes > 0) {
+            std::memcpy(base + sl.k_offset, src, active_bytes);
+            src += active_bytes;
+            std::memcpy(base + sl.v_offset, src, active_bytes);
+            src += active_bytes;
+        }
+    }
+    out_seq_len = hdr.seq_len;
+    return true;
+}
+
+bool write_ram_slot_to_nvme(const std::string& path,
+                            const std::vector<uint8_t>& buf,
+                            std::string* err) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        if (err) *err = "Failed to open NVMe KV slot file for write: " + path;
+        return false;
+    }
+    if (!buf.empty()) {
+        out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    }
+    if (!out.good()) {
+        if (err) *err = "I/O error writing RAM KV slot to NVMe: " + path;
+        return false;
+    }
+    return true;
+}
+
 } // namespace glint

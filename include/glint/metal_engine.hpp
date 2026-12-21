@@ -6,6 +6,7 @@
 #include "glint/model.hpp"
 #include "glint/tokenizer.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -30,6 +31,7 @@ struct EngineOptions {
     std::string kernel_dir;       // Path to src/metal/kernels
     std::string slot_cache_dir;   // Optional NVMe directory for <150ms KV slot paging
     uint32_t    max_ctx    = 65536;
+    uint32_t    max_ram_slots = 3; // Hot in-RAM KV slots for instant multi-agent switching (0 = NVMe only)
     uint32_t    draft_len  = 15;  // Full DFlash-2 block_size - 1 = 15 tokens/round!
     bool        use_mpp    = true;
     EcoMode     eco_mode   = EcoMode::Off;
@@ -145,15 +147,23 @@ public:
     uint32_t    eco_duty_pct() const { return eco_duty_pct_; }
     PowerStatus query_power_status() const;
 
-    // Live telemetry metrics for /metrics endpoint
+    // Live telemetry metrics for /metrics and /stats endpoints
     double   kv_cache_mib() const { return double(kv_layout_.total_bytes) / (1024.0 * 1024.0); }
     uint32_t max_ctx() const { return kv_layout_.max_ctx; }
-    uint64_t total_prompt_tokens() const { return total_prompt_tokens_; }
-    uint64_t total_cached_tokens() const { return total_cached_tokens_; }
-    uint64_t total_generated_tokens() const { return total_generated_tokens_; }
-    double   avg_prefill_tps() const { return total_prefill_ms_ > 0.0 ? double(total_prompt_tokens_ - total_cached_tokens_) * 1000.0 / total_prefill_ms_ : 0.0; }
-    double   avg_decode_tps()  const { return total_decode_ms_  > 0.0 ? double(total_generated_tokens_) * 1000.0 / total_decode_ms_ : 0.0; }
+    uint64_t total_prompt_tokens() const { return total_prompt_tokens_.load(std::memory_order_relaxed); }
+    uint64_t total_cached_tokens() const { return total_cached_tokens_.load(std::memory_order_relaxed); }
+    uint64_t total_generated_tokens() const { return total_generated_tokens_.load(std::memory_order_relaxed); }
+    double   avg_prefill_tps() const { return total_prefill_ms_ > 0.0 ? double(total_prompt_tokens() - total_cached_tokens()) * 1000.0 / total_prefill_ms_ : 0.0; }
+    double   avg_decode_tps()  const { return total_decode_ms_  > 0.0 ? double(total_generated_tokens()) * 1000.0 / total_decode_ms_ : 0.0; }
     double   spec_accept_rate() const { return total_spec_drafted_ > 0 ? double(total_spec_accepted_) / double(total_spec_drafted_) : 0.0; }
+    bool     live_generating() const { return live_generating_.load(std::memory_order_relaxed); }
+    uint32_t live_phase() const { return live_phase_.load(std::memory_order_relaxed); } // 0=idle, 1=prefill, 2=decode
+    double   live_tps() const { return double(live_tps_x100_.load(std::memory_order_relaxed)) / 100.0; }
+    uint32_t live_turn_tokens() const { return live_turn_tokens_.load(std::memory_order_relaxed); }
+    uint32_t active_ctx_tokens() const { return active_ctx_tokens_.load(std::memory_order_relaxed); }
+    uint32_t ram_slots_used() const { return ram_slots_used_.load(std::memory_order_relaxed); }
+    uint64_t ram_slot_hits() const { return ram_slot_hits_.load(std::memory_order_relaxed); }
+    uint64_t nvme_slot_hits() const { return nvme_slot_hits_.load(std::memory_order_relaxed); }
 
     const MetalDeviceInfo& device_info() const { return dev_info_; }
     const GlimmerConfig&   config() const { return cfg_; }
@@ -185,13 +195,22 @@ private:
     EcoMode         eco_mode_  = EcoMode::Off;
     uint32_t        eco_duty_pct_ = 25;
 
-    uint64_t        total_prompt_tokens_    = 0;
-    uint64_t        total_cached_tokens_    = 0;
-    uint64_t        total_generated_tokens_ = 0;
-    double          total_prefill_ms_       = 0.0;
-    double          total_decode_ms_        = 0.0;
-    uint64_t        total_spec_drafted_     = 0;
-    uint64_t        total_spec_accepted_    = 0;
+    std::atomic<uint64_t> total_prompt_tokens_{0};
+    std::atomic<uint64_t> total_cached_tokens_{0};
+    std::atomic<uint64_t> total_generated_tokens_{0};
+    double                total_prefill_ms_       = 0.0;
+    double                total_decode_ms_        = 0.0;
+    uint64_t              total_spec_drafted_     = 0;
+    uint64_t              total_spec_accepted_    = 0;
+
+    std::atomic<bool>     live_generating_{false};
+    std::atomic<uint32_t> live_phase_{0};
+    std::atomic<uint64_t> live_tps_x100_{0};
+    std::atomic<uint32_t> live_turn_tokens_{0};
+    std::atomic<uint32_t> active_ctx_tokens_{0};
+    std::atomic<uint32_t> ram_slots_used_{0};
+    std::atomic<uint64_t> ram_slot_hits_{0};
+    std::atomic<uint64_t> nvme_slot_hits_{0};
 };
 
 } // namespace glint

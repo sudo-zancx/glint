@@ -896,6 +896,37 @@ void HttpServer::handle_client(int client_fd) {
         return;
     }
 
+    if (method == "GET" && path == "/stats") {
+        const uint32_t ph = engine_.live_phase();
+        const char* phase_str = (ph == 1u) ? "reading" : ((ph == 2u) ? "writing" : "idle");
+        std::ostringstream js;
+        js << std::fixed << std::setprecision(2)
+           << "{\"engine\":\"glint\",\"version\":\"0.5.0\",\"device\":\""
+           << json_escape(engine_.device_info().name)
+           << "\",\"metal4_mpp\":" << (engine_.device_info().metal4_mpp_active ? "true" : "false")
+           << ",\"resident\":" << (engine_.is_resident() ? "true" : "false")
+           << ",\"inflight\":" << inflight_.load()
+           << ",\"live_generating\":" << (engine_.live_generating() ? "true" : "false")
+           << ",\"live_phase\":\"" << phase_str << "\""
+           << ",\"live_tps\":" << engine_.live_tps()
+           << ",\"live_turn_tokens\":" << engine_.live_turn_tokens()
+           << ",\"active_ctx_tokens\":" << engine_.active_ctx_tokens()
+           << ",\"kv_mib\":" << engine_.kv_cache_mib()
+           << ",\"max_ctx\":" << engine_.max_ctx()
+           << ",\"avg_prefill_tps\":" << engine_.avg_prefill_tps()
+           << ",\"avg_decode_tps\":" << engine_.avg_decode_tps()
+           << ",\"total_prompt_tokens\":" << engine_.total_prompt_tokens()
+           << ",\"total_cached_tokens\":" << engine_.total_cached_tokens()
+           << ",\"total_generated_tokens\":" << engine_.total_generated_tokens()
+           << ",\"spec_accept_rate\":" << engine_.spec_accept_rate()
+           << ",\"ram_slots_used\":" << engine_.ram_slots_used()
+           << ",\"ram_slot_hits\":" << engine_.ram_slot_hits()
+           << ",\"nvme_slot_hits\":" << engine_.nvme_slot_hits() << "}";
+        send_json(client_fd, 200, js.str());
+        ::close(client_fd);
+        return;
+    }
+
     if (method == "GET" && path == "/metrics") {
         if (cfg_.prometheus_metrics) {
             std::ostringstream pm;
@@ -908,26 +939,36 @@ void HttpServer::handle_client(int client_fd) {
                << "llamacpp:prompt_tokens_seconds " << engine_.avg_prefill_tps() << "\n"
                << "# HELP llamacpp:predicted_tokens_seconds Average decode throughput\n"
                << "llamacpp:predicted_tokens_seconds " << engine_.avg_decode_tps() << "\n"
+               << "# HELP glint_live_tps Instantaneous decode throughput\n"
+               << "glint_live_tps " << engine_.live_tps() << "\n"
                << "# HELP glint_kv_cache_mib FP16 hybrid KV cache size in MiB\n"
                << "glint_kv_cache_mib " << engine_.kv_cache_mib() << "\n"
                << "# HELP glint_spec_accept_rate DFlash-2 block16 acceptance ratio\n"
-               << "glint_spec_accept_rate " << engine_.spec_accept_rate() << "\n";
+               << "glint_spec_accept_rate " << engine_.spec_accept_rate() << "\n"
+               << "# HELP glint_ram_slot_hits Hot in-RAM KV slot cache hits\n"
+               << "glint_ram_slot_hits " << engine_.ram_slot_hits() << "\n"
+               << "# HELP glint_nvme_slot_hits NVMe KV slot cache hits\n"
+               << "glint_nvme_slot_hits " << engine_.nvme_slot_hits() << "\n";
             send_response(client_fd, 200, "OK", "text/plain; version=0.0.4", pm.str());
         } else {
             std::ostringstream js;
             js << std::fixed << std::setprecision(2)
-               << "{\"engine\":\"glint\",\"version\":\"0.4.9\",\"device\":\""
+               << "{\"engine\":\"glint\",\"version\":\"0.5.0\",\"device\":\""
                << json_escape(engine_.device_info().name)
                << "\",\"metal4_mpp\":" << (engine_.device_info().metal4_mpp_active ? "true" : "false")
                << ",\"resident\":" << (engine_.is_resident() ? "true" : "false")
                << ",\"kv_mib\":" << engine_.kv_cache_mib()
                << ",\"max_ctx\":" << engine_.max_ctx()
+               << ",\"live_tps\":" << engine_.live_tps()
                << ",\"avg_prefill_tps\":" << engine_.avg_prefill_tps()
                << ",\"avg_decode_tps\":" << engine_.avg_decode_tps()
                << ",\"total_prompt_tokens\":" << engine_.total_prompt_tokens()
                << ",\"total_cached_tokens\":" << engine_.total_cached_tokens()
                << ",\"total_generated_tokens\":" << engine_.total_generated_tokens()
-               << ",\"spec_accept_rate\":" << engine_.spec_accept_rate() << "}";
+               << ",\"spec_accept_rate\":" << engine_.spec_accept_rate()
+               << ",\"ram_slots_used\":" << engine_.ram_slots_used()
+               << ",\"ram_slot_hits\":" << engine_.ram_slot_hits()
+               << ",\"nvme_slot_hits\":" << engine_.nvme_slot_hits() << "}";
             send_json(client_fd, 200, js.str());
         }
         ::close(client_fd);

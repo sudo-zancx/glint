@@ -319,6 +319,9 @@ struct MetalEngine::Impl {
         std::vector<int32_t> tokens;
         bool                 has_draft_kv = false;
         uint64_t             lru_tick = 0;
+        bool                 on_nvme = false;
+        std::vector<uint8_t> ram_kv;
+        std::vector<uint8_t> ram_draft;
     };
     std::unordered_map<std::string, SavedSlot> saved_slots;
     uint64_t                                   slot_tick = 0;
@@ -1744,25 +1747,45 @@ bool MetalEngine::release_idle_memory() {
     std::lock_guard<std::mutex> lk(impl_->run_mtx);
     if (!resident_) return true;
 
-    // 1. Save active session to NVMe (.glkv/.gldk) before releasing KV cache so resume is <150ms!
-    if (!opts_.slot_cache_dir.empty() && impl_->cached_tokens.size() >= 512u && impl_->buf_kv_cache != nil) {
-        std::string cur_key = Impl::hash_session_prefix(impl_->cached_tokens, tokenizer_.eot_id());
+    // 1. Flush active session and any hot RAM slots to NVMe (.glkv/.gldk) before releasing memory!
+    if (!opts_.slot_cache_dir.empty()) {
         std::error_code ec;
         std::filesystem::create_directories(opts_.slot_cache_dir, ec);
-        const std::string spath = opts_.slot_cache_dir + "/" + cur_key + ".glkv";
-        if (save_kv_slot_nvme(spath, kv_layout_, static_cast<uint32_t>(impl_->cached_tokens.size()),
-                              [impl_->buf_kv_cache contents], nullptr)) {
-            bool saved_dk = false;
-            if (has_draft_ && impl_->draft_kv_synced && impl_->buf_draft_kv != nil) {
-                std::ofstream dout(opts_.slot_cache_dir + "/" + cur_key + ".gldk", std::ios::binary | std::ios::trunc);
-                if (dout) {
-                    dout.write(static_cast<const char*>([impl_->buf_draft_kv contents]),
-                               static_cast<std::streamsize>([impl_->buf_draft_kv length]));
-                    saved_dk = dout.good();
+        if (impl_->cached_tokens.size() >= 512u && impl_->buf_kv_cache != nil) {
+            std::string cur_key = Impl::hash_session_prefix(impl_->cached_tokens, tokenizer_.eot_id());
+            const std::string spath = opts_.slot_cache_dir + "/" + cur_key + ".glkv";
+            if (save_kv_slot_nvme(spath, kv_layout_, static_cast<uint32_t>(impl_->cached_tokens.size()),
+                                  [impl_->buf_kv_cache contents], nullptr)) {
+                bool saved_dk = false;
+                if (has_draft_ && impl_->draft_kv_synced && impl_->buf_draft_kv != nil) {
+                    std::ofstream dout(opts_.slot_cache_dir + "/" + cur_key + ".gldk", std::ios::binary | std::ios::trunc);
+                    if (dout) {
+                        dout.write(static_cast<const char*>([impl_->buf_draft_kv contents]),
+                                   static_cast<std::streamsize>([impl_->buf_draft_kv length]));
+                        saved_dk = dout.good();
+                    }
                 }
+                impl_->saved_slots[cur_key] = {cur_key, impl_->cached_tokens, saved_dk, ++impl_->slot_tick, true, {}, {}};
             }
-            impl_->saved_slots[cur_key] = {cur_key, impl_->cached_tokens, saved_dk, ++impl_->slot_tick};
         }
+        // Flush any hot in-RAM slots to NVMe and free their RAM buffers while idle
+        for (auto& kvp : impl_->saved_slots) {
+            auto& sl = kvp.second;
+            if (!sl.ram_kv.empty()) {
+                if (!sl.on_nvme) {
+                    const std::string spath = opts_.slot_cache_dir + "/" + sl.key + ".glkv";
+                    if (write_ram_slot_to_nvme(spath, sl.ram_kv, nullptr)) {
+                        sl.on_nvme = true;
+                        if (sl.has_draft_kv && !sl.ram_draft.empty()) {
+                            write_ram_slot_to_nvme(opts_.slot_cache_dir + "/" + sl.key + ".gldk", sl.ram_draft, nullptr);
+                        }
+                    }
+                }
+                std::vector<uint8_t>().swap(sl.ram_kv);
+                std::vector<uint8_t>().swap(sl.ram_draft);
+            }
+        }
+        ram_slots_used_.store(0, std::memory_order_relaxed);
     }
 
     // 2. Release all GPU KV + scratch activation buffers (frees ~1.1+ GiB wired Unified Memory)
@@ -1814,6 +1837,7 @@ bool MetalEngine::release_idle_memory() {
 
     impl_->cached_tokens.clear();
     impl_->draft_kv_synced = false;
+    active_ctx_tokens_.store(0, std::memory_order_relaxed);
     resident_ = false;
     return true;
 }
@@ -1822,6 +1846,7 @@ void MetalEngine::reset_kv_cache() {
     std::lock_guard<std::mutex> lk(impl_->run_mtx);
     impl_->cached_tokens.clear();
     impl_->draft_kv_synced = false;
+    active_ctx_tokens_.store(0, std::memory_order_relaxed);
 }
 
 bool MetalEngine::save_session_slot(const std::string& slot_key, std::string* err) {
@@ -1843,7 +1868,7 @@ bool MetalEngine::save_session_slot(const std::string& slot_key, std::string* er
             saved_draft = dout.good();
         }
     }
-    impl_->saved_slots[slot_key] = {slot_key, impl_->cached_tokens, saved_draft, ++impl_->slot_tick};
+    impl_->saved_slots[slot_key] = {slot_key, impl_->cached_tokens, saved_draft, ++impl_->slot_tick, true, {}, {}};
     return true;
 }
 
@@ -2024,30 +2049,104 @@ bool MetalEngine::generate(const std::vector<int32_t>& prompt_tokens,
             return true;
         }
 
-        // 1. Determine reusable KV prefix (with automatic <150ms NVMe .glkv multi-session slot paging!)
+        struct LiveGenGuard {
+            std::atomic<bool>& gen;
+            std::atomic<uint32_t>& phase;
+            std::atomic<uint32_t>& turn_toks;
+            LiveGenGuard(std::atomic<bool>& g, std::atomic<uint32_t>& p, std::atomic<uint32_t>& t)
+                : gen(g), phase(p), turn_toks(t) {
+                turn_toks.store(0, std::memory_order_relaxed);
+                phase.store(1, std::memory_order_relaxed);
+                gen.store(true, std::memory_order_relaxed);
+            }
+            ~LiveGenGuard() {
+                phase.store(0, std::memory_order_relaxed);
+                gen.store(false, std::memory_order_relaxed);
+            }
+        } live_guard(live_generating_, live_phase_, live_turn_tokens_);
+
+        // 1. Determine reusable KV prefix (hot in-RAM 3-slot cache + NVMe .glkv spillover!)
         uint32_t lcp = Impl::compute_safe_lcp(impl_->cached_tokens, prompt_tokens, cfg_.sliding_window);
 
-        if (!opts_.slot_cache_dir.empty()) {
+        if (!opts_.slot_cache_dir.empty() || opts_.max_ram_slots > 0u) {
             constexpr size_t kMaxSavedSlots = 12u;
+            const size_t max_ram = opts_.max_ram_slots;
+            auto count_ram_slots = [&]() -> uint32_t {
+                uint32_t n = 0;
+                for (const auto& kvp : impl_->saved_slots) {
+                    if (!kvp.second.ram_kv.empty()) ++n;
+                }
+                return n;
+            };
             auto save_live_slot = [&](const std::string& keep_key) {
                 if (impl_->cached_tokens.size() < 512u) return;
                 const std::string cur_key = Impl::hash_session_prefix(impl_->cached_tokens, tokenizer_.eot_id());
                 std::error_code ec;
-                std::filesystem::create_directories(opts_.slot_cache_dir, ec);
-                const std::string spath = opts_.slot_cache_dir + "/" + cur_key + ".glkv";
-                if (save_kv_slot_nvme(spath, kv_layout_, static_cast<uint32_t>(impl_->cached_tokens.size()),
-                                      [impl_->buf_kv_cache contents], nullptr)) {
-                    bool saved_dk = false;
-                    if (has_draft_ && impl_->draft_kv_synced && impl_->buf_draft_kv != nil) {
-                        std::ofstream dout(opts_.slot_cache_dir + "/" + cur_key + ".gldk", std::ios::binary | std::ios::trunc);
-                        if (dout) {
-                            dout.write(static_cast<const char*>([impl_->buf_draft_kv contents]),
-                                       static_cast<std::streamsize>([impl_->buf_draft_kv length]));
-                            saved_dk = dout.good();
+
+                if (max_ram > 0u) {
+                    std::vector<uint8_t> rkv;
+                    if (pack_kv_slot_ram(kv_layout_, static_cast<uint32_t>(impl_->cached_tokens.size()),
+                                         [impl_->buf_kv_cache contents], rkv)) {
+                        bool saved_dk = false;
+                        std::vector<uint8_t> rdk;
+                        if (has_draft_ && impl_->draft_kv_synced && impl_->buf_draft_kv != nil) {
+                            const size_t dlen = static_cast<size_t>([impl_->buf_draft_kv length]);
+                            rdk.resize(dlen);
+                            std::memcpy(rdk.data(), [impl_->buf_draft_kv contents], dlen);
+                            saved_dk = true;
                         }
+                        auto& sl = impl_->saved_slots[cur_key];
+                        sl.key = cur_key;
+                        sl.tokens = impl_->cached_tokens;
+                        sl.has_draft_kv = saved_dk;
+                        sl.lru_tick = ++impl_->slot_tick;
+                        sl.on_nvme = false;
+                        sl.ram_kv = std::move(rkv);
+                        sl.ram_draft = std::move(rdk);
                     }
-                    impl_->saved_slots[cur_key] = {cur_key, impl_->cached_tokens, saved_dk, ++impl_->slot_tick};
+                    // Demote LRU RAM slots to NVMe if exceeding max_ram_slots
+                    while (count_ram_slots() > max_ram) {
+                        auto oldest = impl_->saved_slots.end();
+                        for (auto it = impl_->saved_slots.begin(); it != impl_->saved_slots.end(); ++it) {
+                            if (it->second.ram_kv.empty() || it->first == keep_key || it->first == cur_key) continue;
+                            if (oldest == impl_->saved_slots.end() || it->second.lru_tick < oldest->second.lru_tick) {
+                                oldest = it;
+                            }
+                        }
+                        if (oldest == impl_->saved_slots.end()) break;
+                        auto& sl = oldest->second;
+                        if (!opts_.slot_cache_dir.empty()) {
+                            std::filesystem::create_directories(opts_.slot_cache_dir, ec);
+                            if (write_ram_slot_to_nvme(opts_.slot_cache_dir + "/" + sl.key + ".glkv", sl.ram_kv, nullptr)) {
+                                sl.on_nvme = true;
+                                if (sl.has_draft_kv && !sl.ram_draft.empty()) {
+                                    write_ram_slot_to_nvme(opts_.slot_cache_dir + "/" + sl.key + ".gldk", sl.ram_draft, nullptr);
+                                }
+                            }
+                        }
+                        std::vector<uint8_t>().swap(sl.ram_kv);
+                        std::vector<uint8_t>().swap(sl.ram_draft);
+                        if (!sl.on_nvme) impl_->saved_slots.erase(oldest);
+                    }
+                    ram_slots_used_.store(count_ram_slots(), std::memory_order_relaxed);
+                } else if (!opts_.slot_cache_dir.empty()) {
+                    std::filesystem::create_directories(opts_.slot_cache_dir, ec);
+                    const std::string spath = opts_.slot_cache_dir + "/" + cur_key + ".glkv";
+                    if (save_kv_slot_nvme(spath, kv_layout_, static_cast<uint32_t>(impl_->cached_tokens.size()),
+                                          [impl_->buf_kv_cache contents], nullptr)) {
+                        bool saved_dk = false;
+                        if (has_draft_ && impl_->draft_kv_synced && impl_->buf_draft_kv != nil) {
+                            std::ofstream dout(opts_.slot_cache_dir + "/" + cur_key + ".gldk", std::ios::binary | std::ios::trunc);
+                            if (dout) {
+                                dout.write(static_cast<const char*>([impl_->buf_draft_kv contents]),
+                                           static_cast<std::streamsize>([impl_->buf_draft_kv length]));
+                                saved_dk = dout.good();
+                            }
+                        }
+                        impl_->saved_slots[cur_key] = {cur_key, impl_->cached_tokens, saved_dk, ++impl_->slot_tick, true, {}, {}};
+                    }
                 }
+
                 while (impl_->saved_slots.size() > kMaxSavedSlots) {
                     auto oldest = impl_->saved_slots.end();
                     for (auto it = impl_->saved_slots.begin(); it != impl_->saved_slots.end(); ++it) {
@@ -2057,13 +2156,16 @@ bool MetalEngine::generate(const std::vector<int32_t>& prompt_tokens,
                         }
                     }
                     if (oldest == impl_->saved_slots.end()) break;
-                    std::filesystem::remove(opts_.slot_cache_dir + "/" + oldest->first + ".glkv", ec);
-                    std::filesystem::remove(opts_.slot_cache_dir + "/" + oldest->first + ".gldk", ec);
+                    if (!opts_.slot_cache_dir.empty()) {
+                        std::filesystem::remove(opts_.slot_cache_dir + "/" + oldest->first + ".glkv", ec);
+                        std::filesystem::remove(opts_.slot_cache_dir + "/" + oldest->first + ".gldk", ec);
+                    }
                     impl_->saved_slots.erase(oldest);
                 }
+                ram_slots_used_.store(count_ram_slots(), std::memory_order_relaxed);
             };
 
-            // Check if a paged-out NVMe session slot matches a much longer prefix than live GPU KV
+            // Check if a cached RAM or NVMe session slot matches a longer prefix than live GPU KV
             std::string best_slot;
             uint32_t best_saved_lcp = lcp;
             for (const auto& kvp : impl_->saved_slots) {
@@ -2075,27 +2177,45 @@ bool MetalEngine::generate(const std::vector<int32_t>& prompt_tokens,
             }
             if (!best_slot.empty()) {
                 save_live_slot(best_slot);
-                // Load matching NVMe slot straight into Unified Memory
+                auto& slot = impl_->saved_slots[best_slot];
                 uint32_t restored_len = 0;
-                const std::string lpath = opts_.slot_cache_dir + "/" + best_slot + ".glkv";
-                if (load_kv_slot_nvme(lpath, kv_layout_, restored_len, [impl_->buf_kv_cache contents], nullptr)) {
-                    auto& slot = impl_->saved_slots[best_slot];
-                    impl_->cached_tokens = slot.tokens;
-                    if (impl_->cached_tokens.size() > restored_len) impl_->cached_tokens.resize(restored_len);
-                    impl_->draft_kv_synced = false;
-                    if (has_draft_ && slot.has_draft_kv && impl_->buf_draft_kv != nil) {
-                        std::ifstream din(opts_.slot_cache_dir + "/" + best_slot + ".gldk", std::ios::binary);
-                        if (din) {
-                            din.read(static_cast<char*>([impl_->buf_draft_kv contents]),
-                                     static_cast<std::streamsize>([impl_->buf_draft_kv length]));
-                            if (din.good()) impl_->draft_kv_synced = true;
+                bool restored = false;
+                if (!slot.ram_kv.empty()) {
+                    // Instant Unified Memory restore (zero SSD I/O!)
+                    if (unpack_kv_slot_ram(slot.ram_kv, kv_layout_, restored_len, [impl_->buf_kv_cache contents], nullptr)) {
+                        restored = true;
+                        ram_slot_hits_.fetch_add(1, std::memory_order_relaxed);
+                        impl_->draft_kv_synced = false;
+                        if (has_draft_ && slot.has_draft_kv && !slot.ram_draft.empty() && impl_->buf_draft_kv != nil &&
+                            slot.ram_draft.size() == static_cast<size_t>([impl_->buf_draft_kv length])) {
+                            std::memcpy([impl_->buf_draft_kv contents], slot.ram_draft.data(), slot.ram_draft.size());
+                            impl_->draft_kv_synced = true;
                         }
                     }
+                } else if (!opts_.slot_cache_dir.empty()) {
+                    const std::string lpath = opts_.slot_cache_dir + "/" + best_slot + ".glkv";
+                    if (load_kv_slot_nvme(lpath, kv_layout_, restored_len, [impl_->buf_kv_cache contents], nullptr)) {
+                        restored = true;
+                        nvme_slot_hits_.fetch_add(1, std::memory_order_relaxed);
+                        impl_->draft_kv_synced = false;
+                        if (has_draft_ && slot.has_draft_kv && impl_->buf_draft_kv != nil) {
+                            std::ifstream din(opts_.slot_cache_dir + "/" + best_slot + ".gldk", std::ios::binary);
+                            if (din) {
+                                din.read(static_cast<char*>([impl_->buf_draft_kv contents]),
+                                         static_cast<std::streamsize>([impl_->buf_draft_kv length]));
+                                if (din.good()) impl_->draft_kv_synced = true;
+                            }
+                        }
+                    }
+                }
+                if (restored) {
+                    impl_->cached_tokens = slot.tokens;
+                    if (impl_->cached_tokens.size() > restored_len) impl_->cached_tokens.resize(restored_len);
                     slot.lru_tick = ++impl_->slot_tick;
                     lcp = Impl::compute_safe_lcp(impl_->cached_tokens, prompt_tokens, cfg_.sliding_window);
                 }
             } else if ((impl_->cached_tokens.size() - lcp) >= 256u && impl_->cached_tokens.size() >= 512u) {
-                // Diverging session (even if sharing a long system prompt!): save outgoing agent's KV slot first!
+                // Diverging session: save outgoing agent's KV slot into RAM/NVMe before overwriting!
                 save_live_slot("");
             }
         }
@@ -2194,11 +2314,14 @@ bool MetalEngine::generate(const std::vector<int32_t>& prompt_tokens,
         out_stats.prefill_ms = std::chrono::duration<double, std::milli>(t_prefill_1 - t_prefill_0).count();
 
         impl_->cached_tokens = prompt_tokens;
+        active_ctx_tokens_.store(static_cast<uint32_t>(impl_->cached_tokens.size()), std::memory_order_relaxed);
+        live_phase_.store(2, std::memory_order_relaxed);
         if (use_spec && lcp <= draft_win_start) {
             impl_->draft_kv_synced = true;
         }
 
         // Sample first token from prefill logits
+        auto t_live_dec_0 = std::chrono::steady_clock::now();
         std::mt19937_64 step_rng(params.seed);
         const auto* logits_ptr = static_cast<const float*>([impl_->buf_logits contents]);
         int32_t next_tok = sample_token_logits(logits_ptr, cfg_.vocab_size,
@@ -2213,6 +2336,15 @@ bool MetalEngine::generate(const std::vector<int32_t>& prompt_tokens,
 
         auto emit_tok = [&](int32_t tok) -> bool {
             out_stats.generated_tokens++;
+            live_turn_tokens_.store(out_stats.generated_tokens, std::memory_order_relaxed);
+            active_ctx_tokens_.store(static_cast<uint32_t>(impl_->cached_tokens.size()), std::memory_order_relaxed);
+            if (out_stats.generated_tokens >= 2u) {
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_live_dec_0).count();
+                if (ms > 10.0) {
+                    const double tps = double(out_stats.generated_tokens) * 1000.0 / ms;
+                    live_tps_x100_.store(static_cast<uint64_t>(tps * 100.0), std::memory_order_relaxed);
+                }
+            }
             if (on_token) {
                 if (!on_token(tok, tokenizer_.decode_token(tok))) return false;
             }
@@ -2443,13 +2575,16 @@ bool MetalEngine::generate(const std::vector<int32_t>& prompt_tokens,
         auto t_dec_1 = std::chrono::steady_clock::now();
         out_stats.decode_ms = std::chrono::duration<double, std::milli>(t_dec_1 - t_dec_0).count();
 
-        total_prompt_tokens_    += out_stats.prompt_tokens;
-        total_cached_tokens_    += out_stats.cached_tokens;
-        total_generated_tokens_ += out_stats.generated_tokens;
+        total_prompt_tokens_.fetch_add(out_stats.prompt_tokens, std::memory_order_relaxed);
+        total_cached_tokens_.fetch_add(out_stats.cached_tokens, std::memory_order_relaxed);
+        total_generated_tokens_.fetch_add(out_stats.generated_tokens, std::memory_order_relaxed);
         total_prefill_ms_       += out_stats.prefill_ms;
         total_decode_ms_        += out_stats.decode_ms;
         total_spec_drafted_     += out_stats.spec_drafted;
         total_spec_accepted_    += out_stats.spec_accepted;
+        if (out_stats.decode_ms > 5.0 && out_stats.generated_tokens >= 2u) {
+            live_tps_x100_.store(static_cast<uint64_t>(out_stats.decode_tps() * 100.0), std::memory_order_relaxed);
+        }
         return true;
     }
 }

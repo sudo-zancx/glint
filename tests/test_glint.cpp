@@ -72,6 +72,33 @@ int main(int argc, char** argv) {
             }
         }
         CHECK(match, "NVMe KV slot compact save/load bit-exact round-trip");
+
+        // 2b. Hot in-RAM KV slot pack/unpack + RAM-to-NVMe demotion bit-exact round-trip
+        std::vector<uint8_t> ram_buf;
+        std::vector<uint8_t> dst_ram(kv.total_bytes, 0), dst_demote(kv.total_bytes, 0);
+        uint32_t seq_ram = 0, seq_demote = 0;
+        bool ok_pack = glint::pack_kv_slot_ram(kv, 3000, src.data(), ram_buf);
+        bool ok_unpack = ok_pack && glint::unpack_kv_slot_ram(ram_buf, kv, seq_ram, dst_ram.data(), &err);
+        bool ok_demote = ok_unpack && glint::write_ram_slot_to_nvme(tmp_path, ram_buf, &err) &&
+                         glint::load_kv_slot_nvme(tmp_path, kv, seq_demote, dst_demote.data(), &err);
+        std::remove(tmp_path.c_str());
+
+        bool match_ram = ok_demote && (seq_ram == 3000) && (seq_demote == 3000);
+        if (match_ram) {
+            for (const auto& sl : kv.layers) {
+                size_t active_b = size_t(std::min(3000u, sl.capacity_toks)) * sl.bytes_per_tok;
+                for (size_t i = 0; i < active_b; ++i) {
+                    if (src[sl.k_offset + i] != dst_ram[sl.k_offset + i] ||
+                        src[sl.v_offset + i] != dst_ram[sl.v_offset + i] ||
+                        src[sl.k_offset + i] != dst_demote[sl.k_offset + i] ||
+                        src[sl.v_offset + i] != dst_demote[sl.v_offset + i]) {
+                        match_ram = false;
+                        break;
+                    }
+                }
+            }
+        }
+        CHECK(match_ram, "In-RAM KV slot pack/unpack + NVMe demotion bit-exact round-trip");
     }
 
     // 3. DFlash-2 Viterbi Lattice Walk & Exact Lossless Speculative Verification
