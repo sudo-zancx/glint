@@ -904,7 +904,7 @@ void HttpServer::handle_client(int client_fd) {
                             : (engine_.eco_mode() == EcoMode::Auto) ? "auto" : "off";
         std::ostringstream js;
         js << std::fixed << std::setprecision(2)
-           << "{\"engine\":\"glint\",\"version\":\"0.5.1\",\"device\":\""
+           << "{\"engine\":\"glint\",\"version\":\"0.6.0\",\"device\":\""
            << json_escape(engine_.device_info().name)
            << "\",\"metal4_mpp\":" << (engine_.device_info().metal4_mpp_active ? "true" : "false")
            << ",\"resident\":" << (engine_.is_resident() ? "true" : "false")
