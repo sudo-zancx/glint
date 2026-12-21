@@ -17,7 +17,7 @@ void print_usage() {
         << "                [--kernels <dir>] [--prompt <text>] [--max-tokens 64] [--temp 0.0]\n"
         << "                [--no-spec] [--parity] [--ctx 65536] [--raw]\n"
         << "  glint serve   --model <model.gguf> [--draft <dflash2.gguf>] [--lora <lora.gguf>]\n"
-        << "                [--kernels <dir>] [--port 8089] [--ctx 65536] [--slot-dir <dir>]\n";
+        << "                [--kernels <dir>] [--port 8089] [--ctx 65536] [--slot-dir <dir>] [--ram-slots 3]\n";
 }
 
 int cmd_bench(const std::string& kernel_dir, bool use_mpp) {
@@ -244,6 +244,7 @@ int main(int argc, char** argv) {
             else if (a == "--lora" && i + 1 < argc) opts.lora_path = argv[++i];
             else if (a == "--kernels" && i + 1 < argc) opts.kernel_dir = argv[++i];
             else if (a == "--slot-dir" && i + 1 < argc) opts.slot_cache_dir = argv[++i];
+            else if (a == "--ram-slots" && i + 1 < argc) opts.max_ram_slots = static_cast<uint32_t>(std::stoul(argv[++i]));
             else if (a == "--host" && i + 1 < argc) scfg.host = argv[++i];
             else if (a == "--port" && i + 1 < argc) scfg.port = static_cast<uint16_t>(std::stoi(argv[++i]));
             else if (a == "--ctx" && i + 1 < argc) opts.max_ctx = static_cast<uint32_t>(std::stoul(argv[++i]));
